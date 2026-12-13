@@ -1,0 +1,60 @@
+#!/bin/bash
+#
+# Builds the web page into web/build: universal_crc compiled to WebAssembly,
+# the page with the version and help text filled in, and the C source to
+# download. Needs clang with a WASI sysroot (Debian and Ubuntu: clang lld
+# wasi-libc libclang-rt-dev-wasm32) and a native C compiler.
+#
+# Usage: web/build.sh [--preview]
+# --preview marks the page as a preview, for the local network.
+
+set -euo pipefail
+
+preview=
+if [[ ${1:-} == --preview ]]; then
+    preview=1
+elif [[ $# -gt 0 ]]; then
+    echo "Usage: web/build.sh [--preview]" >&2
+    exit 2
+fi
+
+cd "$(dirname "$0")/.."
+out=web/build
+CC=${CC:-cc}
+
+rm -rf "$out"
+mkdir -p "$out"
+
+clang --target=wasm32-wasi -Oz -flto -Wl,--strip-all -o "$out/universal_crc.wasm" universal_crc.c
+
+# The version and help text come from the tool itself
+$CC -std=c99 -O2 -o "$out/universal_crc" universal_crc.c
+version=$("$out/universal_crc" --version | sed -n '1s/^universal_crc //p')
+"$out/universal_crc" --help | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' > "$out/help.txt"
+rm "$out/universal_crc"
+
+awk -v version="$version" -v help="$out/help.txt" -v preview="$preview" '
+    /^@PREVIEW@$/ {
+        if (preview) {
+            print "<p class=\"note\">"
+            print "Preview of universal_crc " version ", visible on the local network only."
+            print "</p>"
+            print ""
+        }
+        next
+    }
+    /^@HELP@$/ {
+        while ((getline line < help) > 0) {
+            print line
+        }
+        next
+    }
+    {
+        gsub(/@VERSION@/, version)
+        print
+    }' web/index.html > "$out/index.html"
+rm "$out/help.txt"
+
+cp web/app.js web/wasi.js universal_crc.c "$out/"
+echo "Built universal_crc $version${preview:+ as a preview} in $out:"
+ls -l "$out"

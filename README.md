@@ -1,186 +1,231 @@
 # universal_crc
 
-**universal_crc** is a utility for generating optimized C code for CRC calculation.
+**universal_crc** generates portable, optimized C code that calculates a CRC: any width from 1
+to 64 bits, any polynomial, and all the parameters of the
+[CRC catalogue](https://reveng.sourceforge.io/crc-catalogue/). All 112 catalogue models up to
+64 bits are built in.
 
 ## Building
 
-Compile the source with:
-
 ```
-gcc -Os -o universal_crc universal_crc.c
+cc -O2 -o universal_crc universal_crc.c
 ```
 
----
+Any C99 compiler works.
 
-## Help Text
-
-This is the help text from the program and serves as documentation:
+## Quick start
 
 ```
-universal_crc version 1.3a
-Copyright (C) 2011 Danjel McGougan <danjel.mcgougan@gmail.com>
+universal_crc --model=CRC-32 --algorithm=interleaved -o src
+```
 
-Usage: universal_crc <parameters>
+writes `src/crc.h` and `src/crc.c`. Use them like this:
 
-Parameters:
-  -b <bits> | --bits=<bits>
-    Number of bits in the CRC register, 1-64 is supported
-    Mandatory parameter
+```c
+#include "crc.h"
 
-  -p <polynomial> | --poly=<polynomial>
-    CRC polynomial value;
-    Coefficient of x^0 is bit 0 (LSB) of this value
-    Coefficient of x^1 is bit 1 of this value, etc.
-    Coefficient of x^<bits> is implied 1
-    Bit-reversed automatically if -r is used
-    Mandatory parameter
+uint32_t crc = crc_calc(data, len);       /* all at once */
 
-  -i <init> | --init=<init>
-    Initial value of the CRC register
-    Not bit-reversed even if -r is used
-    Default 0 if not specified
+uint32_t crc = crc_init();                /* or in pieces */
+crc = crc_update(crc, part1, len1);
+crc = crc_update(crc, part2, len2);
+crc = crc_final(crc);
+```
 
-  -x <xor> | --xor=<xor>
-    Value that is XORed to the final CRC register value
-    Not bit-reversed even if -r is used
-    Default 0 if not specified
+`--name=crc32` renames the functions, the table and the files, so several CRCs can live in one
+program. `--test` also writes a test program that checks the generated code against the
+reference implementation in universal_crc. Without `-o`, everything is written to standard
+output as one file that compiles on its own.
 
-  -r | --reverse
-    Bit-reverse the CRC register (LSB is shifted out and MSB in)
-    This also means that message bits are processed LSB first
-    Default is not to reverse
+The generated code is plain C99 with `<stdint.h>` types. It works on any CPU and byte order without
+configuration, passes the undefined behaviour sanitizer, compiles without warnings under
+`-Wall -Wextra -Wconversion -Wsign-conversion`, and can be included from C++.
 
-  -n | --non-direct
-    Shift in message bits into the CRC register and augment the
-    message. This is equivalent to the direct method of not
-    augmenting the message and XORing the message bits with the
-    bits shifted out of the CRC register, but the initial CRC
-    register value needs to be converted (if it is non-zero) for
-    compatibility.
-    Default is direct mode.
+A CRC can also be given as it is printed in the catalogue; `check` and `residue` are verified:
 
-  -a <algorithm> | --algorithm=<algorithm>
-    CRC algorithm to use:
-      bit    standard bit-at-a-time algorithm (default, smallest cache footprint)
-      tab16  table-driven algorithm with small cache footprint (16 table entries)
-      tab16i table-driven using two independent lookups (32 table entries)
-             good for superscalar cores
-      tab    standard table-driven algorithm (256 table entries)
-      tabw   standard table-driven algorithm, word-at-a-time
-             same as tab but reads 32 bits at a time from memory
-      tabi   table-driven algorithm, four independent lookups (1024 entries)
-             good for superscalar cores
-             inspired by crc32 algorithm in zlib originally by Rodney Brown
-      tabiw  table-driven algorithm, four independent lookups, word-at-a-time
-             same as tabi but reads 32 bits at a time from memory
+```
+universal_crc width=16 poly=0x1021 init=0xffff refin=false refout=false xorout=0x0000 \
+    check=0x29b1 residue=0x0000 name="CRC-16/IBM-3740"
+```
 
-  --crc-type=<type>
-    Use <type> as the unsigned integer type to hold the CRC value
+## Help text
 
-  --tab-type=<type>
-    Use <type> as the unsigned integer type to hold the CRC table entries
+```
+universal_crc version 2.0
+Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>
 
-  --test
-    Generate test code
+Usage: universal_crc [OPTION]... [KEY=VALUE]...
+Generate C code that calculates a CRC.
+
+CRC parameters, named as in the CRC catalogue
+(https://reveng.sourceforge.io/crc-catalogue/):
+  -m, --model=NAME      start from a catalogue model, such as CRC-32 or
+                        CRC-16/MODBUS; see --list-models
+  -w, --width=BITS      register width in bits, 1-64
+  -p, --poly=HEX        polynomial in normal form, without the x^width term
+  -i, --init=HEX        initial register value (default 0)
+      --refin[=BOOL]    take each input byte least significant bit first
+                        (default false)
+      --refout[=BOOL]   reflect the register before the final XOR
+                        (default false)
+  -x, --xorout=HEX      XORed into the result (default 0)
+      --augmented-init=HEX
+                        instead of --init: the initial register of the
+                        augmented algorithm, as some specifications give
+                        it; it is converted to init
+
+  --width and --poly are required without --model; other options override
+  the model's parameters. Hexadecimal values may have a 0x prefix.
+
+  KEY=VALUE arguments with the keys width, poly, init, refin, refout,
+  xorout, check, residue and name are also accepted, so a model from the
+  catalogue can be pasted as it is. check and residue are verified, name
+  is ignored.
+
+Generated code:
+  -a, --algorithm=ALGO  algorithm, see below (default byte)
+      --interleave=N    CRCs calculated at once by the interleaved
+                        algorithm, 1-8 (default 4)
+      --name=NAME       prefix of the functions and table, and the file
+                        name (default crc)
+      --crc-type=TYPE   C type of the CRC: an unsigned type at least as wide
+                        as the default, the smallest uintN_t that fits
+      --table-type=TYPE C type of the table entries, with the same rules
+                        (default: the CRC type)
+  -o, --output=DIR      write NAME.h and NAME.c in DIR; without -o, all
+                        files are written to standard output
+      --test            also generate a test program (NAME_test.c)
+
+Other:
+      --list-models     list the catalogue models
+      --self-check      check the built-in models
+  -h, --help            show this help
+  -V, --version         show the version
+
+Algorithms:
+  bitwise      1 bit at a time, no table
+  nibble       4 bits at a time, 16-entry table
+  nibble2      8 bits at a time, two lookups in a 32-entry table
+  byte         8 bits at a time, 256-entry table
+  word         32 bits at a time, four lookups in a 1024-entry table
+  interleaved  64 bits at a time, several CRCs at once, 4096-entry table
+
+  interleaved is the fastest on out-of-order 64-bit CPUs. On 32-bit and
+  in-order CPUs, word or byte suits better: they cannot run many lookups
+  at once, and the 64-bit arithmetic and larger table cost more. Use
+  bitwise, nibble or nibble2 where memory is tight.
 
 Examples:
-  universal_crc -b 32 -p 0x04c11db7 -i 0xffffffff -x 0xffffffff -r
-  (CRC used in i.e. Ethernet, commonly known as CRC-32)
+  universal_crc --model=CRC-32 --algorithm=word
+  universal_crc --width=16 --poly=0x1021 --init=0xffff --name=crc16
+  universal_crc width=16 poly=0x8005 init=0xffff refin=true refout=true \
+      xorout=0x0000 check=0x4b37
 
-  universal_crc -b 16 -p 0x1021
-  (CRC used in XMODEM/CRC)
-
-This program is free software; you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation; version 2 of the License.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
+Report bugs to Danjel McGougan <danjel@mcgougan.se>.
 ```
-
----
 
 ## Performance
 
-These performance numbers show the number of CPU cycles per byte needed to calculate the CRC in a cache-warm scenario, measured on an **AMD Athlon 5050e (64-bit Linux)**.
+From `test/perf.sh` on an Intel Core i3-10100 with gcc 15.2 and `-O2`. The columns are CRC widths;
+r means reflected. zlib's `crc32()` is shown for comparison.
 
-The **tabiw** algorithm at around **2 cycles/byte** represents state-of-the-art performance for software CRC.
-
-Compiled with **gcc 4.7.2** (Ubuntu 12.10) using `-O2`.
+Throughput on 64 KiB buffers in GB/s (higher is better):
 
 ```
-bits  algo     cycles/byte
-----  ----     -----------
- 3    bit       41.00
- 5    bit       41.00
- 8    bit       41.00
-13    bit       41.00
-16    bit       41.00
-23    bit       41.00
-32    bit       41.00
-49    bit       27.00
-64    bit       27.00
- 3    tab16     13.12
- 5    tab16     13.00
- 8    tab16     13.00
-13    tab16     12.12
-16    tab16     12.13
-23    tab16     13.00
-32    tab16     13.00
-49    tab16     12.13
-64    tab16     12.13
- 3    tab16i    8.00
- 5    tab16i    8.00
- 8    tab16i    8.00
-13    tab16i    10.00
-16    tab16i    10.00
-23    tab16i    10.12
-32    tab16i    10.13
-49    tab16i    9.12
-64    tab16i    9.12
- 3    tab       6.12
- 5    tab       6.12
- 8    tab       6.12
-13    tab       8.00
-16    tab       8.00
-23    tab       7.00
-32    tab       7.00
-49    tab       7.00
-64    tab       7.00
- 3    tabw      5.13
- 5    tabw      5.13
- 8    tabw      5.13
-13    tabw      6.25
-16    tabw      6.25
-23    tabw      5.06
-32    tabw      5.06
-49    tabw      5.06
-64    tabw      5.06
- 3    tabi      3.08
- 5    tabi      3.08
- 8    tabi      3.08
-13    tabi      3.26
-16    tabi      3.27
-23    tabi      3.73
-32    tabi      3.73
-49    tabi      4.28
-64    tabi      4.28
- 3    tabiw     2.08
- 5    tabiw     2.08
- 8    tabiw     2.08
-13    tabiw     1.77
-16    tabiw     1.77
-23    tabiw     2.27
-32    tabiw     2.27
-49    tabiw     2.57
-64    tabiw     2.57
+                  8     16   16 r     32   32 r     64   64 r
+bitwise        0.61   0.41   0.12   0.46   0.12   0.52   0.12
+nibble         0.25   0.25   0.28   0.28   0.28   0.28   0.28
+nibble2        0.42   0.38   0.42   0.38   0.42   0.41   0.42
+byte           0.61   0.47   0.52   0.47   0.52   0.53   0.52
+word           1.70   1.40   1.50   1.52   1.56   1.38   1.42
+interleaved    3.89   3.90   4.61   3.90   4.55   4.22   4.70
+zlib                                       4.53
 ```
 
----
+Time of one call on 64-byte buffers in ns (lower is better):
+
+```
+                  8     16   16 r     32   32 r     64   64 r
+bitwise        66.2  137.5  514.8  120.9  512.5  103.7  511.9
+nibble        241.2  239.7  203.8  204.3  205.8  203.9  204.1
+nibble2       135.7  160.8  140.3  157.8  140.3  143.4  140.5
+byte           65.9  111.3  101.0  118.4  101.6  100.2  101.0
+word           25.7   37.7   33.2   36.4   34.1   41.2   38.5
+interleaved    22.7   22.6   20.0   22.7   19.7   20.4   19.5
+zlib                                       95.6
+```
+
+`interleaved` calculates several CRCs at once on interleaved 64-bit words and combines them at the
+end, the interleaved word-by-word CRC described by Andrew Kadatch and Bob Jenkins in *Everything we
+know about CRC but afraid to forget* (2010). The CPU can then do several table lookups at the same
+time. Words left over, and buffers too short to interleave, are added 8 bytes at a time, so it is
+also the fastest on short buffers. `--interleave` sets the number of CRCs; 4, the default, was the
+best overall here. Its table has 4096 entries, half as many with `--interleave=1`.
+
+The gain comes from out-of-order, superscalar CPUs running many lookups at once. 32-bit and in-order
+CPUs, such as most microcontrollers, have little of that to offer and pay more for the 64-bit
+arithmetic and the larger table, so `word` or `byte` suits them better.
+
+Run the script on your own machine, with your own compiler flags:
+
+```
+test/perf.sh -O3 -march=native
+```
+
+gcc 15 recognises some bit-at-a-time CRC loops and replaces them with its own code, which is why the
+non-reflected `bitwise` figures differ so much from the reflected ones.
+
+## Tests
+
+- `test/test.sh` checks the built-in models, then generates, compiles and runs test programs for
+  every algorithm with widths from 1 to 64, all four combinations of refin and refout, every
+  catalogue model and wider C types. They are compiled with strict warnings as errors and the
+  undefined behaviour sanitizer. `CC=clang test/test.sh` tests with clang.
+- `test/perf.sh` measures the speed, as above.
+
+## Web page
+
+`web/` holds the page at <https://www.mcgougan.se/>, where the code can be generated in the
+browser: universal_crc, compiled to WebAssembly, runs there and writes its files to memory.
+`web/build.sh` builds the page into `web/build`, filling in the version and help text from the
+tool. It needs clang with a WASI sysroot; on Debian and Ubuntu, the packages `clang`, `lld`,
+`wasi-libc` and `libclang-rt-dev-wasm32`.
+
+## Changes since 1.3a
+
+This version is not compatible with 1.x command lines.
+
+- Options named as in the CRC catalogue: `--width`, `--poly`, `--init`, `--refin`, `--refout` and
+  `--xorout`. `--refin` and `--refout` can differ. `--model` selects a built-in catalogue model,
+  and catalogue lines can be pasted as `KEY=VALUE` arguments.
+- `--augmented-init` replaces `-n`. The 1.x options `-b`, `--bits`, `--xor`, `-r`, `--reverse`
+  and `--tab-type` are gone.
+- New `interleaved` algorithm, for every CRC. On the machine above, it is as fast as zlib's
+  `crc32()` on large buffers and several times faster on short ones.
+- The algorithms have new names: `bit` is `bitwise`, `tab16` is `nibble`, `tab16i` is
+  `nibble2` and `tab` is `byte`. `tabi` and `tabiw` are merged into `word`, and `tabw` is gone.
+  The default is now `byte`.
+- The generated code is portable: `word` reads 32-bit words byte by byte in a fixed order, which
+  compilers turn into a single load. `ARCH_LITTLE_ENDIAN` is gone, as are the separate little- and
+  big-endian tables.
+- New in the generated API: `crc_update()` for data in pieces, `--name`, `-o`, C++ guards, and
+  `const void *` data. `crc_calc()`, `crc_init()`, `crc_next()` and `crc_final()` work as before.
+- The header comment names the catalogue model and lists the parameters, check and residue, and the
+  command line that generates the same code.
+- The test programs use fixed test data, so the output is the same on every platform.
+- New test and benchmark scripts.
+- Licensed under the GPL version 3 instead of version 2, and the generated code is explicitly free
+  to use.
+
+## License
+
+universal_crc is licensed under the GNU General Public License, version 3; see [LICENSE](LICENSE).
+
+The code it generates is not covered by the GPL. It is free to use, copy, modify and distribute for
+any purpose, without conditions, including in closed-source and commercial products. Each generated
+file says so.
 
 ## Contact
 
-Bug reports and feedback are highly welcome!  
+Bug reports and feedback are highly welcome!
 Contact: **<danjel@mcgougan.se>**
