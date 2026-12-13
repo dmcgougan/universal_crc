@@ -16,7 +16,7 @@ Any C99 compiler works.
 ## Quick start
 
 ```
-universal_crc --model=CRC-32 --algorithm=interleaved -o src
+universal_crc --model=CRC-32 --algorithm=clmul -o src
 ```
 
 writes `src/crc.h` and `src/crc.c`. Use them like this:
@@ -51,7 +51,7 @@ universal_crc width=16 poly=0x1021 init=0xffff refin=false refout=false xorout=0
 ## Help text
 
 ```
-universal_crc version 2.0
+universal_crc version 2.1
 Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>
 
 Usage: universal_crc [OPTION]... [KEY=VALUE]...
@@ -85,7 +85,7 @@ CRC parameters, named as in the CRC catalogue
 Generated code:
   -a, --algorithm=ALGO  algorithm, see below (default byte)
       --interleave=N    CRCs calculated at once by the interleaved
-                        algorithm, 1-8 (default 4)
+                        algorithm, also used by clmul, 1-8 (default 4)
       --name=NAME       prefix of the functions and table, and the file
                         name (default crc)
       --crc-type=TYPE   C type of the CRC: an unsigned type at least as wide
@@ -109,11 +109,13 @@ Algorithms:
   byte         8 bits at a time, 256-entry table
   word         32 bits at a time, four lookups in a 1024-entry table
   interleaved  64 bits at a time, several CRCs at once, 4096-entry table
+  clmul        carry-less multiplication on x86-64 and ARM64, else interleaved
 
-  interleaved is the fastest on out-of-order 64-bit CPUs. On 32-bit and
-  in-order CPUs, word or byte suits better: they cannot run many lookups
-  at once, and the 64-bit arithmetic and larger table cost more. Use
-  bitwise, nibble or nibble2 where memory is tight.
+  clmul is the fastest on x86-64 and 64-bit ARM, and interleaved on other
+  out-of-order 64-bit CPUs. On 32-bit and in-order CPUs, word or byte
+  suits better: they cannot run many lookups at once, and the 64-bit
+  arithmetic and larger table cost more. Use bitwise, nibble or nibble2
+  where memory is tight.
 
 Examples:
   universal_crc --model=CRC-32 --algorithm=word
@@ -138,8 +140,9 @@ nibble         0.25   0.25   0.28   0.28   0.28   0.28   0.28
 nibble2        0.42   0.38   0.42   0.38   0.42   0.41   0.42
 byte           0.61   0.47   0.52   0.47   0.52   0.53   0.52
 word           1.70   1.40   1.50   1.52   1.56   1.38   1.42
-interleaved    3.89   3.90   4.61   3.90   4.55   4.22   4.70
-zlib                                       4.53
+interleaved    3.89   3.90   4.62   3.90   4.53   4.23   4.71
+clmul         22.63  22.65  27.16  22.55  27.03  22.58  27.06
+zlib                                       4.51
 ```
 
 Time of one call on 64-byte buffers in ns (lower is better):
@@ -151,20 +154,34 @@ nibble        241.2  239.7  203.8  204.3  205.8  203.9  204.1
 nibble2       135.7  160.8  140.3  157.8  140.3  143.4  140.5
 byte           65.9  111.3  101.0  118.4  101.6  100.2  101.0
 word           25.7   37.7   33.2   36.4   34.1   41.2   38.5
-interleaved    22.7   22.6   20.0   22.7   19.7   20.4   19.5
-zlib                                       95.6
+interleaved    22.4   22.3   19.9   22.6   19.5   20.1   19.1
+clmul          21.2   19.1   17.2   19.3   17.7   17.9   17.9
+zlib                                       97.5
 ```
 
 `interleaved` calculates several CRCs at once on interleaved 64-bit words and combines them at the
 end, the interleaved word-by-word CRC described by Andrew Kadatch and Bob Jenkins in *Everything we
 know about CRC but afraid to forget* (2010). The CPU can then do several table lookups at the same
 time. Words left over, and buffers too short to interleave, are added 8 bytes at a time, so it is
-also the fastest on short buffers. `--interleave` sets the number of CRCs; 4, the default, was the
-best overall here. Its table has 4096 entries, half as many with `--interleave=1`.
+also fast on short buffers. `--interleave` sets the number of CRCs; 4, the default, was the best
+overall here. Its table has 4096 entries, half as many with `--interleave=1`.
 
 The gain comes from out-of-order, superscalar CPUs running many lookups at once. 32-bit and in-order
 CPUs, such as most microcontrollers, have little of that to offer and pay more for the 64-bit
 arithmetic and the larger table, so `word` or `byte` suits them better.
+
+`clmul` uses carry-less multiplication, as described by Vinodh Gopal et al. in *Fast CRC Computation
+for Generic Polynomials Using PCLMULQDQ Instruction* (Intel, 2009). The message is a polynomial, and
+a 128-bit block of it, multiplied by x^d mod P, moves forward over the d bits that follow it without
+changing the CRC. Four blocks are moved forward at a time, then combined, and the 128 bits left are
+added by table. It uses PCLMULQDQ on x86-64 with GCC or Clang, checked when the program runs. On
+64-bit ARM it uses PMULL when the compiler targets it, with `-march=armv8-a+crypto` or by default on
+Apple CPUs; otherwise, with Clang 19 or later, it checks for PMULL when the program runs, which
+needs libgcc from GCC 14 or later, or compiler-rt, to link. GCC has no such check on ARM yet.
+Elsewhere, on CPUs without the instructions, for data shorter than 64 bytes and for the bytes after
+the last 16-byte block, it uses the `interleaved` code and its table. Define `CRC_NO_CLMUL`
+(`NAME_NO_CLMUL` with `--name=name`) to use only the table code. With MSVC and clang-cl it uses the
+table code for now.
 
 Run the script on your own machine, with your own compiler flags:
 
@@ -180,7 +197,10 @@ non-reflected `bitwise` figures differ so much from the reflected ones.
 - `test/test.sh` checks the built-in models, then generates, compiles and runs test programs for
   every algorithm with widths from 1 to 64, all four combinations of refin and refout, every
   catalogue model and wider C types. They are compiled with strict warnings as errors and the
-  undefined behaviour sanitizer. `CC=clang test/test.sh` tests with clang.
+  undefined behaviour sanitizer. `clmul` is tested both with and without carry-less
+  multiplication. If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, every catalogue
+  model is also tested with `clmul` on 64-bit ARM, with and without PMULL, and with Clang 19 or
+  later checking for it when the program runs. `CC=clang test/test.sh` tests with clang.
 - `test/perf.sh` measures the speed, as above.
 
 ## Web page
@@ -191,7 +211,15 @@ browser: universal_crc, compiled to WebAssembly, runs there and writes its files
 tool. It needs clang with a WASI sysroot; on Debian and Ubuntu, the packages `clang`, `lld`,
 `wasi-libc` and `libclang-rt-dev-wasm32`.
 
-## Changes since 1.3a
+## Changes in 2.1
+
+- New `clmul` algorithm: carry-less multiplication on x86-64 and 64-bit ARM, for every CRC, with
+  the `interleaved` code elsewhere. The CPU is checked when the program runs, except on ARM with
+  GCC. On the machine above, it runs at 22-27 GB/s on large buffers,
+  about six times `interleaved` and zlib's `crc32()`.
+- The tests also run `clmul` without carry-less multiplication, and on 64-bit ARM under QEMU.
+
+## Changes in 2.0
 
 This version is not compatible with 1.x command lines.
 

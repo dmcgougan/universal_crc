@@ -15,6 +15,9 @@
  *   Bob Jenkins (2010): the interleaved algorithm is their interleaved
  *   word-by-word CRC, section 4.11
  *
+ *   Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
+ *   Instruction, by Vinodh Gopal et al. (Intel, 2009): the clmul algorithm
+ *
  * The built-in models come from the Catalogue of parametrised CRC
  * algorithms by Greg Cook (https://reveng.sourceforge.io/crc-catalogue/),
  * all those up to 64 bits.
@@ -48,7 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VERSION "2.0"
+#define VERSION "2.1"
 
 typedef uint64_t reg_t;
 
@@ -345,7 +348,8 @@ enum algo {
     ALGO_NIBBLE2,
     ALGO_BYTE,
     ALGO_WORD,
-    ALGO_INTERLEAVED
+    ALGO_INTERLEAVED,
+    ALGO_CLMUL
 };
 
 static const struct {
@@ -360,6 +364,8 @@ static const struct {
     { "word", ALGO_WORD, "32 bits at a time, four lookups in a 1024-entry table" },
     { "interleaved", ALGO_INTERLEAVED,
       "64 bits at a time, several CRCs at once, 4096-entry table" },
+    { "clmul", ALGO_CLMUL,
+      "carry-less multiplication on x86-64 and ARM64, else interleaved" },
 };
 
 #define ALGORITHM_COUNT (sizeof(algorithms) / sizeof(algorithms[0]))
@@ -689,6 +695,7 @@ static struct table_layout table_layout(const struct gen *g)
     case ALGO_BYTE: return byte;
     case ALGO_WORD: return word;
     case ALGO_INTERLEAVED: return interleaved;
+    case ALGO_CLMUL: return interleaved;
     }
     return none;
 }
@@ -839,6 +846,7 @@ static void emit_next_body(const struct gen *g)
     case ALGO_BYTE:
     case ALGO_WORD:
     case ALGO_INTERLEAVED:
+    case ALGO_CLMUL:
         /* 256-entry table, or the first 256 entries of a larger table */
         if (t == 8) {
             e = str("${table}[crc ^ byte]");
@@ -982,12 +990,29 @@ static void emit_interleaved_helpers(const struct gen *g)
     }
 }
 
+/* The register, crc, as a uint64_t in the layout of ${name}_word() */
+static const char *crc_to_word(const struct gen *g)
+{
+    if (!g->m.refin && g->tbits < 64) {
+        return str("(uint64_t)crc << %u", 64 - g->tbits);
+    }
+    return g->custom_type ? "(uint64_t)crc" : "crc";
+}
+
+/* And back: c, in the layout of ${name}_word(), as a register value */
+static const char *crc_from_word(const struct gen *g, const char *c)
+{
+    if (!g->m.refin && g->tbits < 64) {
+        return str("(${type})(%s >> %u)", c, 64 - g->tbits);
+    }
+    return g->tbits == 64 && !g->custom_type ? c : str("(${type})%s", c);
+}
+
 /* The part of name_update() that adds whole words */
 static void emit_interleaved_loop(const struct gen *g)
 {
     unsigned int n = g->interleave;
     unsigned int group = 8 * n;
-    bool top = !g->m.refin && g->tbits < 64;
     unsigned int j;
 
     emit("/* Single bytes until p is aligned for 64-bit reads */\n"
@@ -996,11 +1021,7 @@ static void emit_interleaved_loop(const struct gen *g)
              "len--;\n"
          "}\n\n");
 
-    if (top) {
-        emit("uint64_t c = (uint64_t)crc << %u;\n\n", 64 - g->tbits);
-    } else {
-        emit("uint64_t c = %s;\n\n", g->custom_type ? "(uint64_t)crc" : "crc");
-    }
+    emit("uint64_t c = %s;\n\n", crc_to_word(g));
 
     if (n > 1) {
         const char *others = "";
@@ -1038,11 +1059,260 @@ static void emit_interleaved_loop(const struct gen *g)
              "p += 8;\n"
              "len -= 8;\n"
          "}\n");
-    if (top) {
-        emit("crc = (${type})(c >> %u);\n", 64 - g->tbits);
-    } else {
-        emit(g->tbits == 64 && !g->custom_type ? "crc = c;\n" : "crc = (${type})c;\n");
+    emit("crc = %s;\n", crc_from_word(g, "c"));
+}
+
+/*
+ * The clmul algorithm: carry-less multiplication, as described by Gopal et
+ * al., "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
+ * Instruction" (Intel, 2009). The message is a polynomial; a 128-bit block of
+ * it, multiplied by x^d mod P, moves forward over the d bits that follow it,
+ * without changing the CRC. Four blocks are moved forward at a time, then
+ * combined. The 128 bits left are added by table, with ${name}_word(). Data
+ * too short for this, and CPUs without the instructions, use the interleaved
+ * code, which also adds the bytes after the last whole block.
+ */
+
+/* 16-byte blocks moved forward at a time */
+#ifndef CLMUL_BLOCKS
+#define CLMUL_BLOCKS 4
+#endif
+
+/* The shortest data worth carry-less multiplication */
+#ifndef CLMUL_CUTOFF
+#define CLMUL_CUTOFF (16 * CLMUL_BLOCKS)
+#endif
+
+#if CLMUL_BLOCKS < 1 || CLMUL_CUTOFF < 16 * CLMUL_BLOCKS
+#error "name_clmul() needs CLMUL_BLOCKS blocks of 16 bytes at least"
+#endif
+
+/* x^n mod P, in normal form */
+static reg_t xpow_mod(const struct model *m, unsigned int n)
+{
+    return feed_bits(m, 1, 0, n);
+}
+
+/*
+ * The constants for moving a 128-bit block forward over distance bits:
+ * x^(distance + 64) mod P for its first 64 bits and x^distance mod P for the
+ * others. With refin, the block's first 64 bits are in the low lane, and the
+ * constants are reflected, and one less in degree, as a reflected carry-less
+ * product comes out one bit lower than the reflected product.
+ */
+static const char *clmul_constants(const struct gen *g, unsigned int distance)
+{
+    const struct model *m = &g->m;
+
+    if (m->refin) {
+        return str("${name}_v128_make(%s, %s)",
+                   hex(reflect(xpow_mod(m, distance - 1), 64), 16),
+                   hex(reflect(xpow_mod(m, distance + 63), 64), 16));
     }
+    return str("${name}_v128_make(%s, %s)", hex(xpow_mod(m, distance + 64), 16),
+               hex(xpow_mod(m, distance), 16));
+}
+
+/*
+ * The helpers that differ between CPUs, on 128-bit blocks. Without refin, a
+ * block is read with its first byte as the most significant.
+ */
+static void emit_clmul_helpers(const struct gen *g)
+{
+    bool reverse = !g->m.refin;
+
+    emit("/*\n"
+         " * Carry-less multiplication where the CPU has it: PCLMULQDQ on x86-64 with\n"
+         " * GCC or Clang, checked when the program runs; PMULL on 64-bit ARM when the\n"
+         " * compiler targets it (with -march=armv8-a+crypto, or by default on Apple\n"
+         " * CPUs), or else with Clang 19 or later, checked when the program runs;\n"
+         " * that needs libgcc from GCC 14 or later, or compiler-rt, to link. Define\n"
+         " * ${NAME}_NO_CLMUL to use only the tables.\n"
+         " */\n");
+
+    emit("#if defined(__x86_64__) && defined(__GNUC__) && !defined(${NAME}_NO_CLMUL)\n"
+         "#define ${NAME}_CLMUL 1\n"
+         "#define ${NAME}_CLMUL_TARGET __attribute__((target(\"pclmul,ssse3\")))\n"
+         "#include <immintrin.h>\n\n"
+         "typedef __m128i ${name}_v128;\n\n"
+         "/* Whether this CPU has the instructions */\n"
+         "static inline int ${name}_have_clmul(void)\n"
+         "{\n"
+             "return __builtin_cpu_supports(\"pclmul\") && __builtin_cpu_supports(\"ssse3\");\n"
+         "}\n\n"
+         "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_make(uint64_t hi, uint64_t lo)\n"
+         "{\n"
+             "return _mm_set_epi64x((long long)hi, (long long)lo);\n"
+         "}\n\n");
+    if (reverse) {
+        emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_reverse(${name}_v128 v)\n"
+             "{\n"
+                 "return _mm_shuffle_epi8(v, _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7,\n"
+                 "                                        8, 9, 10, 11, 12, 13, 14, 15));\n"
+             "}\n\n"
+             "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
+             "{\n"
+                 "return ${name}_v128_reverse(_mm_loadu_si128((const void *)p));\n"
+             "}\n\n"
+             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
+             "{\n"
+                 "_mm_storeu_si128((void *)p, ${name}_v128_reverse(v));\n"
+             "}\n\n");
+    } else {
+        emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
+             "{\n"
+                 "return _mm_loadu_si128((const void *)p);\n"
+             "}\n\n"
+             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
+             "{\n"
+                 "_mm_storeu_si128((void *)p, v);\n"
+             "}\n\n");
+    }
+    emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_xor(${name}_v128 a, ${name}_v128 b)\n"
+         "{\n"
+             "return _mm_xor_si128(a, b);\n"
+         "}\n\n"
+         "/* Both halves of a, multiplied by the matching halves of k, added */\n"
+         "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_advance(${name}_v128 a, ${name}_v128 k)\n"
+         "{\n"
+             "return _mm_xor_si128(_mm_clmulepi64_si128(a, k, 0x00),\n"
+             "                     _mm_clmulepi64_si128(a, k, 0x11));\n"
+         "}\n\n");
+
+    emit("#elif defined(__aarch64__) && defined(__AARCH64EL__) && !defined(${NAME}_NO_CLMUL) && \\\n"
+         "\t(defined(__ARM_FEATURE_AES) || (defined(__clang__) && __clang_major__ >= 19))\n"
+         "#define ${NAME}_CLMUL 1\n"
+         "#include <arm_neon.h>\n\n"
+         "typedef uint64x2_t ${name}_v128;\n\n"
+         "#ifdef __ARM_FEATURE_AES\n"
+         "#define ${NAME}_CLMUL_TARGET\n\n"
+         "/* The compiler targets a CPU with the instructions */\n"
+         "static inline int ${name}_have_clmul(void)\n"
+         "{\n"
+             "return 1;\n"
+         "}\n"
+         "#else\n"
+         "#define ${NAME}_CLMUL_TARGET __attribute__((target(\"+aes\")))\n\n"
+         "/* Whether this CPU has the instructions */\n"
+         "static inline int ${name}_have_clmul(void)\n"
+         "{\n"
+             "return __builtin_cpu_supports(\"aes\");\n"
+         "}\n"
+         "#endif\n\n"
+         "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_make(uint64_t hi, uint64_t lo)\n"
+         "{\n"
+             "return vcombine_u64(vcreate_u64(lo), vcreate_u64(hi));\n"
+         "}\n\n");
+    if (reverse) {
+        emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_reverse(${name}_v128 v)\n"
+             "{\n"
+                 "uint64x2_t r = vreinterpretq_u64_u8(vrev64q_u8(vreinterpretq_u8_u64(v)));\n\n"
+                 "return vextq_u64(r, r, 1);\n"
+             "}\n\n"
+             "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
+             "{\n"
+                 "return ${name}_v128_reverse(vreinterpretq_u64_u8(vld1q_u8(p)));\n"
+             "}\n\n"
+             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
+             "{\n"
+                 "vst1q_u8(p, vreinterpretq_u8_u64(${name}_v128_reverse(v)));\n"
+             "}\n\n");
+    } else {
+        emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
+             "{\n"
+                 "return vreinterpretq_u64_u8(vld1q_u8(p));\n"
+             "}\n\n"
+             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
+             "{\n"
+                 "vst1q_u8(p, vreinterpretq_u8_u64(v));\n"
+             "}\n\n");
+    }
+    emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_xor(${name}_v128 a, ${name}_v128 b)\n"
+         "{\n"
+             "return veorq_u64(a, b);\n"
+         "}\n\n"
+         "/* Both halves of a, multiplied by the matching halves of k, added */\n"
+         "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_advance(${name}_v128 a, ${name}_v128 k)\n"
+         "{\n"
+             "poly64x2_t pa = vreinterpretq_p64_u64(a);\n"
+             "poly64x2_t pk = vreinterpretq_p64_u64(k);\n"
+             "poly128_t lo = vmull_p64(vgetq_lane_p64(pa, 0), vgetq_lane_p64(pk, 0));\n"
+             "poly128_t hi = vmull_high_p64(pa, pk);\n\n"
+             "return veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi));\n"
+         "}\n\n"
+         "#endif\n\n");
+}
+
+/* name_clmul(): the same for every CPU, on the helpers above */
+static void emit_clmul_function(const struct gen *g)
+{
+    unsigned int b = CLMUL_BLOCKS;
+    unsigned int j;
+
+    emit("#ifdef ${NAME}_CLMUL\n"
+         "/*\n"
+         " * Add n bytes, a multiple of 16 and at least %u, to the CRC c, held as for\n"
+         " * ${name}_word(). The CRC is added to the first block; blocks of 128 bits\n"
+         " * are then multiplied forward over the blocks that follow, and combined\n"
+         " * into one. Its 128 bits are added by table to a zero CRC.\n"
+         " */\n"
+         "${NAME}_CLMUL_TARGET static uint64_t ${name}_clmul(uint64_t c, const uint8_t *p, size_t n)\n"
+         "{\n", 16 * b);
+    emit(    "const ${name}_v128 k%u = %s;\n", 128 * b, clmul_constants(g, 128 * b));
+    if (b > 1) {
+        emit("const ${name}_v128 k128 = %s;\n", clmul_constants(g, 128));
+    }
+    emit(    "${name}_v128 a0 = ${name}_v128_xor(${name}_v128_load(p), ${name}_v128_make(%s));\n",
+             g->m.refin ? "0, c" : "c, 0");
+    for (j = 1; j < b; j++) {
+        emit("${name}_v128 a%u = ${name}_v128_load(p + %u);\n", j, 16 * j);
+    }
+    emit(    "uint8_t bytes[16];\n\n"
+             "p += %u;\n"
+             "n -= %u;\n\n"
+             "/* %u blocks at a time, each multiplied forward over the %u that follow */\n"
+             "while (n >= %u) {\n", 16 * b, 16 * b, b, b, 16 * b);
+    for (j = 0; j < b; j++) {
+        emit(    "a%u = ${name}_v128_xor(${name}_v128_advance(a%u, k%u), ${name}_v128_load(p%s));\n",
+                 j, j, 128 * b, j ? str(" + %u", 16 * j) : "");
+    }
+    emit(        "p += %u;\n"
+                 "n -= %u;\n"
+             "}\n\n", 16 * b, 16 * b);
+    if (b > 1) {
+        emit("/* Combined into one block */\n");
+        for (j = 1; j < b; j++) {
+            emit("a0 = ${name}_v128_xor(${name}_v128_advance(a0, k128), a%u);\n", j);
+        }
+        emit("\n");
+    }
+    emit(    "/* The remaining blocks */\n"
+             "while (n >= 16) {\n"
+                 "a0 = ${name}_v128_xor(${name}_v128_advance(a0, k128), ${name}_v128_load(p));\n"
+                 "p += 16;\n"
+                 "n -= 16;\n"
+             "}\n\n"
+             "/* The 128 bits left, added by table to a zero CRC */\n"
+             "${name}_v128_store(bytes, a0);\n"
+             "c = ${name}_word(${name}_load64(bytes));\n"
+             "return ${name}_word(c ^ ${name}_load64(bytes + 8));\n"
+         "}\n"
+         "#endif\n\n");
+}
+
+/* The part of name_update() that uses carry-less multiplication */
+static void emit_clmul_update(const struct gen *g)
+{
+    emit("#ifdef ${NAME}_CLMUL\n"
+         "/* Carry-less multiplication for long data, where the CPU has it */\n"
+         "if (len >= %u && ${name}_have_clmul()) {\n"
+             "size_t n = len & ~(size_t)15;\n\n"
+             "crc = %s;\n"
+             "p += n;\n"
+             "len -= n;\n"
+         "}\n"
+         "#endif\n", CLMUL_CUTOFF,
+         crc_from_word(g, str("${name}_clmul(%s, p, n)", crc_to_word(g))));
 }
 
 static reg_t init_register(const struct gen *g)
@@ -1201,7 +1471,8 @@ static void emit_source(const struct gen *g)
      */
     bool word = g->algo == ALGO_WORD && g->tbits > 8;
     bool bytes4 = g->algo == ALGO_WORD && g->tbits == 8;
-    bool interleaved = g->algo == ALGO_INTERLEAVED;
+    bool interleaved = g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL;
+    bool clmul = g->algo == ALGO_CLMUL;
 
     emit("/*\n * ${name}.c\n *\n"
          " * Generated by universal_crc " VERSION "; free to use without conditions,\n"
@@ -1243,6 +1514,10 @@ static void emit_source(const struct gen *g)
         emit("}\n\n");
     } else if (interleaved) {
         emit_interleaved_helpers(g);
+        if (clmul) {
+            emit_clmul_helpers(g);
+            emit_clmul_function(g);
+        }
     } else if (bytes4) {
         emit("/* Add 4 bytes */\n");
         emit("static inline ${type} ${name}_next4(${type} crc, const uint8_t *p)\n{\n");
@@ -1271,6 +1546,9 @@ static void emit_source(const struct gen *g)
                      "len -= 4;\n"
                  "}\n");
     } else if (interleaved) {
+        if (clmul) {
+            emit_clmul_update(g);
+        }
         emit_interleaved_loop(g);
     }
     if (word || bytes4 || interleaved) {
@@ -1303,15 +1581,29 @@ static uint64_t random_next(uint64_t *state)
 }
 
 #define TEST_OFFSETS 8
-#define TEST_MAX_LENGTHS (4 * 8 * 8 + 9)
+#define TEST_INTERLEAVED_LENGTHS(interleave) (4 * 8 * (interleave) + 9)
+#define TEST_CLMUL_LENGTHS (CLMUL_CUTOFF + 3 * 16 * CLMUL_BLOCKS + 3 * 16 + 16)
+#define TEST_MAX_LENGTHS (TEST_INTERLEAVED_LENGTHS(8) > TEST_CLMUL_LENGTHS ? \
+                          TEST_INTERLEAVED_LENGTHS(8) : TEST_CLMUL_LENGTHS)
 
 /*
- * The lengths tested: 0 to 72 bytes, and for the interleaved algorithm
- * enough for the alignment, three groups and a tail
+ * The lengths tested: 0 to 72 bytes; for the interleaved algorithm, enough
+ * for the alignment, three groups and a tail; for clmul, enough for three
+ * rounds of blocks, remaining blocks and a tail, and the interleaved code
  */
 static unsigned int test_lengths(const struct gen *g)
 {
-    return g->algo == ALGO_INTERLEAVED ? 4 * 8 * g->interleave + 9 : 73;
+    unsigned int interleaved = TEST_INTERLEAVED_LENGTHS(g->interleave);
+    unsigned int clmul = TEST_CLMUL_LENGTHS;
+
+    switch (g->algo) {
+    case ALGO_INTERLEAVED:
+        return interleaved;
+    case ALGO_CLMUL:
+        return interleaved > clmul ? interleaved : clmul;
+    default:
+        return 73;
+    }
 }
 
 static void emit_test(const struct gen *g)
@@ -1454,7 +1746,7 @@ static void help(void)
     printf("Generated code:\n"
            "  -a, --algorithm=ALGO  algorithm, see below (default byte)\n"
            "      --interleave=N    CRCs calculated at once by the interleaved\n"
-           "                        algorithm, 1-8 (default 4)\n"
+           "                        algorithm, also used by clmul, 1-8 (default 4)\n"
            "      --name=NAME       prefix of the functions and table, and the file\n"
            "                        name (default crc)\n"
            "      --crc-type=TYPE   C type of the CRC: an unsigned type at least as wide\n"
@@ -1474,10 +1766,11 @@ static void help(void)
         printf("  %-12s %s\n", algorithms[i].name, algorithms[i].description);
     }
     printf("\n"
-           "  interleaved is the fastest on out-of-order 64-bit CPUs. On 32-bit and\n"
-           "  in-order CPUs, word or byte suits better: they cannot run many lookups\n"
-           "  at once, and the 64-bit arithmetic and larger table cost more. Use\n"
-           "  bitwise, nibble or nibble2 where memory is tight.\n\n");
+           "  clmul is the fastest on x86-64 and 64-bit ARM, and interleaved on other\n"
+           "  out-of-order 64-bit CPUs. On 32-bit and in-order CPUs, word or byte\n"
+           "  suits better: they cannot run many lookups at once, and the 64-bit\n"
+           "  arithmetic and larger table cost more. Use bitwise, nibble or nibble2\n"
+           "  where memory is tight.\n\n");
     printf("Examples:\n"
            "  %s --model=CRC-32 --algorithm=word\n"
            "  %s --width=16 --poly=0x1021 --init=0xffff --name=crc16\n"
@@ -2024,7 +2317,7 @@ static const char *make_command(const struct gen *g, const struct options *o)
     for (i = 0; i < ALGORITHM_COUNT; i++) {
         if (algorithms[i].algo == g->algo) {
             words[count++] = str("--algorithm=%s", algorithms[i].name);
-            if (g->algo == ALGO_INTERLEAVED) {
+            if (g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL) {
                 words[count++] = str("--interleave=%u", g->interleave);
             }
         }
@@ -2097,8 +2390,8 @@ int main(int argc, char *argv[])
     current = &g;
     g.m = make_model(&o);
     g.algo = o.algo;
-    if (o.interleave && g.algo != ALGO_INTERLEAVED) {
-        usage_error("--interleave is only for --algorithm=interleaved");
+    if (o.interleave && g.algo != ALGO_INTERLEAVED && g.algo != ALGO_CLMUL) {
+        usage_error("--interleave is only for the interleaved and clmul algorithms");
     }
     g.interleave = o.interleave ? o.interleave : DEFAULT_INTERLEAVE;
     g.name = o.name;

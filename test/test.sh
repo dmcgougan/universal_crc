@@ -32,7 +32,9 @@ echo "Checking the built-in models"
 "$work/universal_crc" --self-check
 
 # Generates code for one case in its own directory, then compiles and runs the
-# test program. Arguments: case number, then universal_crc options.
+# test program; for clmul, also without carry-less multiplication. Set ARM to
+# cross-compile with ARM_CC and ARM_FLAGS and run under QEMU instead.
+# Arguments: case number, then universal_crc options.
 run_case() {
     local n=$1
     shift
@@ -42,15 +44,33 @@ run_case() {
         ! ls "$dir"/*.h >/dev/null 2>&1; then
         echo "FAIL (generate): $*"; cat "$dir/log"; return 1
     fi
-    local name
+    local name variant
     name=$(basename "$dir"/*.h .h)
-    # shellcheck disable=SC2086
-    if ! $CC $TEST_CFLAGS -o "$dir/test" "$dir/$name.c" "$dir/${name}_test.c" 2>"$dir/log"; then
-        echo "FAIL (compile): $*"; head -20 "$dir/log"; return 1
+    local variants=("")
+    if [[ " $* " == *" --algorithm=clmul "* ]]; then
+        variants+=("-D${name^^}_NO_CLMUL")
     fi
-    if ! "$dir/test" >"$dir/log" 2>&1; then
-        echo "FAIL (run): $*"; head -10 "$dir/log"; return 1
-    fi
+    for variant in "${variants[@]}"; do
+        if [[ ${ARM:-} ]]; then
+            # shellcheck disable=SC2086
+            if ! $ARM_CC $ARM_FLAGS $variant -o "$dir/test" "$dir/$name.c" \
+                "$dir/${name}_test.c" 2>"$dir/log"; then
+                echo "FAIL (compile for ARM $variant): $*"; head -20 "$dir/log"; return 1
+            fi
+            if ! qemu-aarch64 "$dir/test" >"$dir/log" 2>&1; then
+                echo "FAIL (run on ARM $variant): $*"; head -10 "$dir/log"; return 1
+            fi
+            continue
+        fi
+        # shellcheck disable=SC2086
+        if ! $CC $TEST_CFLAGS $variant -o "$dir/test" "$dir/$name.c" "$dir/${name}_test.c" \
+            2>"$dir/log"; then
+            echo "FAIL (compile $variant): $*"; head -20 "$dir/log"; return 1
+        fi
+        if ! "$dir/test" >"$dir/log" 2>&1; then
+            echo "FAIL (run $variant): $*"; head -10 "$dir/log"; return 1
+        fi
+    done
     rm -rf "$dir"
 }
 export -f run_case
@@ -68,7 +88,7 @@ random_hex() {
     printf '0x%x' "$value"
 }
 
-algorithms=(bitwise nibble nibble2 byte word interleaved)
+algorithms=(bitwise nibble nibble2 byte word interleaved clmul)
 widths="1 2 3 4 5 7 8 9 12 15 16 17 23 24 31 32 33 40 47 48 56 63 64"
 if [[ $quick ]]; then
     widths="3 8 12 16 24 32 40 64"
@@ -124,6 +144,8 @@ for level in 1 2 3 4 5 6 7 8; do
             --algorithm=interleaved --interleave=$level")
     done
 done
+cases+=("--model=CRC-32 --algorithm=clmul --interleave=1")
+cases+=("--model=CRC-64/WE --algorithm=clmul --interleave=8")
 cases+=("--model=CRC-16/KERMIT --algorithm=word --crc-type=uint_fast16_t")
 cases+=("--model=CRC-12/UMTS --algorithm=word --table-type=uint32_t")
 
@@ -136,6 +158,34 @@ echo "Running ${#cases[@]} generated test programs with $CC, $JOBS at a time"
 failures=$(for c in "${cases[@]}"; do echo $c; done | nl -ba |
     xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' run_case | tee /dev/stderr |
     grep -c FAIL || true)
+
+# 64-bit ARM, under QEMU: every model with clmul, with PMULL chosen when
+# compiling, without PMULL, and with Clang 19 or later, checked when running
+if command -v aarch64-linux-gnu-gcc >/dev/null && command -v qemu-aarch64 >/dev/null; then
+    arm_cases=()
+    while read -r model; do
+        arm_cases+=("--model=$model --algorithm=clmul")
+    done < <("$work/universal_crc" --list-models | sed 's/.*name="\([^"]*\)".*/\1/')
+    arm_builds=("aarch64-linux-gnu-gcc|-march=armv8-a+crypto" "aarch64-linux-gnu-gcc|-march=armv8-a")
+    clang_major=$(clang -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define __clang_major__ //p')
+    if (( ${clang_major:-0} >= 19 )); then
+        arm_builds+=("clang --target=aarch64-linux-gnu|-march=armv8-a")
+    else
+        echo "Skipping the ARM test of the CPU check: it needs Clang 19 or later"
+    fi
+    for build in "${arm_builds[@]}"; do
+        echo "Running ${#arm_cases[@]} test programs for ARM (${build/|/ }) under QEMU"
+        export ARM=1 ARM_CC=${build%%|*}
+        export ARM_FLAGS="-std=c99 -O1 -static ${build#*|} $warnings"
+        arm_failures=$(printf '%s\n' "${arm_cases[@]}" | nl -ba |
+            xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' run_case | tee /dev/stderr |
+            grep -c FAIL || true)
+        failures=$((failures + arm_failures))
+        unset ARM ARM_CC ARM_FLAGS
+    done
+else
+    echo "Skipping the ARM tests: aarch64-linux-gnu-gcc or qemu-aarch64 is missing"
+fi
 
 echo "Checking the single-file output and C++"
 "$work/universal_crc" --model=CRC-32C --algorithm=word --name=crc32c --test > "$work/single.c"

@@ -95,7 +95,7 @@ function toolArguments() {
         }
     }
     args.push(`--algorithm=${$('algorithm').value}`);
-    if ($('algorithm').value === 'interleaved' && $('interleave').value !== '4') {
+    if (usesInterleave() && $('interleave').value !== '4') {
         args.push(`--interleave=${$('interleave').value}`);
     }
     for (const [id, option] of [['name', 'name'], ['crc-type', 'crc-type'],
@@ -109,6 +109,11 @@ function toolArguments() {
         args.push('--test');
     }
     return args;
+}
+
+// The algorithms that take --interleave
+function usesInterleave() {
+    return ['interleaved', 'clmul'].includes($('algorithm').value);
 }
 
 function shellWord(arg) {
@@ -213,7 +218,7 @@ function showModel(model) {
 function showAlgorithm(algorithms) {
     const algorithm = algorithms.find((a) => a.name === $('algorithm').value);
     $('algorithm-description').textContent = algorithm ? `${algorithm.name}: ${algorithm.description}.` : '';
-    $('interleave-field').hidden = $('algorithm').value !== 'interleaved';
+    $('interleave-field').hidden = !usesInterleave();
 }
 
 // The form is kept in the address, so a configuration can be shared as a link
@@ -232,7 +237,7 @@ function saveState() {
         state.set('refout', String(p.refout));
     }
     state.set('algorithm', $('algorithm').value);
-    if ($('algorithm').value === 'interleaved' && $('interleave').value !== '4') {
+    if (usesInterleave() && $('interleave').value !== '4') {
         state.set('interleave', $('interleave').value);
     }
     if ($('name').value.trim() && $('name').value.trim() !== 'crc') {
@@ -383,7 +388,7 @@ async function start() {
         option.textContent = algorithm.name;
         $('algorithm').append(option);
     }
-    $('algorithm').value = 'interleaved';
+    $('algorithm').value = 'clmul';
 
     loadState(algorithms);
     $('model').value = matchingModel(formParameters())?.name ?? '';

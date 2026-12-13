@@ -424,7 +424,7 @@ in your browser, or download the tool.
 
 <p>
 Compile it with any C99 compiler: <code>cc -O2 -o universal_crc universal_crc.c</code>. Then, for
-example, <code>universal_crc --model=CRC-32 --algorithm=interleaved -o src</code> writes
+example, <code>universal_crc --model=CRC-32 --algorithm=clmul -o src</code> writes
 <code>src/crc.h</code> and <code>src/crc.c</code>. Use them like this:
 </p>
 
@@ -465,8 +465,9 @@ nibble         0.25   0.25   0.28   0.28   0.28   0.28   0.28
 nibble2        0.42   0.38   0.42   0.38   0.42   0.41   0.42
 byte           0.61   0.47   0.52   0.47   0.52   0.53   0.52
 word           1.70   1.40   1.50   1.52   1.56   1.38   1.42
-interleaved    3.89   3.90   4.61   3.90   4.55   4.22   4.70
-zlib                                       4.53
+interleaved    3.89   3.90   4.62   3.90   4.53   4.23   4.71
+clmul         22.63  22.65  27.16  22.55  27.03  22.58  27.06
+zlib                                       4.51
 </pre>
 
 <p>Time of one call on 64-byte buffers in ns (lower is better):</p>
@@ -478,8 +479,9 @@ nibble        241.2  239.7  203.8  204.3  205.8  203.9  204.1
 nibble2       135.7  160.8  140.3  157.8  140.3  143.4  140.5
 byte           65.9  111.3  101.0  118.4  101.6  100.2  101.0
 word           25.7   37.7   33.2   36.4   34.1   41.2   38.5
-interleaved    22.7   22.6   20.0   22.7   19.7   20.4   19.5
-zlib                                       95.6
+interleaved    22.4   22.3   19.9   22.6   19.5   20.1   19.1
+clmul          21.2   19.1   17.2   19.3   17.7   17.9   17.9
+zlib                                       97.5
 </pre>
 
 <p>
@@ -487,7 +489,17 @@ zlib                                       95.6
 them at the end: the interleaved word-by-word CRC described by Andrew Kadatch and Bob Jenkins in
 <em>Everything we know about CRC but afraid to forget</em> (2010). An out-of-order CPU can then do
 many table lookups at the same time. Words left over, and buffers too short to interleave, are
-added 8 bytes at a time, so it is also the fastest on short buffers.
+added 8 bytes at a time, so it is also fast on short buffers.
+</p>
+
+<p>
+<code>clmul</code> uses carry-less multiplication, as described by Vinodh Gopal et al. in <em>Fast
+CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction</em> (Intel, 2009): a 128-bit
+block of the message, multiplied by a constant, moves forward over the data that follows it without
+changing the CRC. It uses PCLMULQDQ on x86-64 with GCC or Clang, checked when the program runs, and
+PMULL on 64-bit ARM when the compiler targets it (<code>-march=armv8-a+crypto</code>, or by default
+on Apple CPUs) or, with Clang 19 or later, checked when the program runs. Elsewhere, and for short
+data, it uses the <code>interleaved</code> code.
 </p>
 
 <p class="note">

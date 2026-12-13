@@ -23,7 +23,7 @@ fi
 models=(CRC-8/SMBUS CRC-16/XMODEM CRC-16/ARC CRC-32/BZIP2 CRC-32/ISO-HDLC CRC-64/ECMA-182
         CRC-64/XZ)
 labels=("8" "16" "16 r" "32" "32 r" "64" "64 r")
-algorithms=(bitwise nibble nibble2 byte word interleaved)
+algorithms=(bitwise nibble nibble2 byte word interleaved clmul)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
