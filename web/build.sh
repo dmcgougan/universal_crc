@@ -33,7 +33,11 @@ version=$("$out/universal_crc" --version | sed -n '1s/^universal_crc //p')
 "$out/universal_crc" --help | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' > "$out/help.txt"
 rm "$out/universal_crc"
 
-awk -v version="$version" -v help="$out/help.txt" -v preview="$preview" '
+# Keep cached scripts and WASM in sync, even between previews of the same version.
+assets=$(cat web/app.js web/wasi.js "$out/universal_crc.wasm" universal_crc.c | cksum | awk '{print $1}')
+sed "s/@ASSETS@/$assets/g" web/app.js > "$out/app.js"
+
+awk -v version="$version" -v help="$out/help.txt" -v preview="$preview" -v assets="$assets" '
     /^@PREVIEW@$/ {
         if (preview) {
             print "<p class=\"note\">"
@@ -51,10 +55,11 @@ awk -v version="$version" -v help="$out/help.txt" -v preview="$preview" '
     }
     {
         gsub(/@VERSION@/, version)
+        gsub(/@ASSETS@/, assets)
         print
     }' web/index.html > "$out/index.html"
 rm "$out/help.txt"
 
-cp web/app.js web/wasi.js universal_crc.c "$out/"
+cp web/wasi.js universal_crc.c "$out/"
 echo "Built universal_crc $version${preview:+ as a preview} in $out:"
 ls -l "$out"

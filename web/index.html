@@ -4,373 +4,230 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="universal_crc generates portable, optimized C99 code for any CRC.">
+<meta name="description" content="universal_crc generates portable, high-performance C99 and Rust code for any CRC.">
 <title>universal_crc — CRC code generator</title>
 <style>
   :root {
     color-scheme: dark;
-    --background: #0b1020;
-    --surface: #121a2e;
-    --surface-raised: #18233d;
-    --text: #dce6f2;
-    --muted: #94a7bd;
-    --accent: #59d6c7;
-    --accent-bright: #8cf0df;
-    --warm: #f3b95f;
-    --border: #2a3a58;
-    --code: #09101e;
+    --background: #10151e;
+    --surface: #19212e;
+    --border: #344151;
+    --code: #0b1018;
+    --text: #e2e8f0;
+    --muted: #a9b7c8;
+    --accent: #70ddc9;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
   }
 
-  * {
-    box-sizing: border-box;
-  }
-
-  html {
-    scroll-behavior: smooth;
-  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
 
   body {
     margin: 0;
-    background:
-      radial-gradient(circle at 85% 0%, rgba(89, 214, 199, .12), transparent 28rem),
-      var(--background);
+    background: var(--background);
     color: var(--text);
-    font: 17px/1.7 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font: 1rem/1.55 system-ui, sans-serif;
   }
 
   main {
-    width: min(980px, calc(100% - 2rem));
+    width: min(60rem, 100% - 2rem);
     margin: 0 auto;
-    padding: 3.5rem 0 5rem;
+    padding: 1.4rem 0 2rem;
   }
 
-  header {
-    padding: 2.5rem;
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    background: linear-gradient(135deg, var(--surface-raised), var(--surface));
-    box-shadow: 0 20px 60px rgba(0, 0, 0, .25);
-  }
-
-  .eyebrow {
-    margin: 0 0 .5rem;
-    color: var(--accent);
-    font-size: .8rem;
-    font-weight: 750;
-    letter-spacing: .16em;
-    text-transform: uppercase;
-  }
-
-  h1 {
-    margin: 0;
-    color: #fff;
-    font: 800 clamp(2.6rem, 8vw, 5.5rem)/1 ui-monospace, SFMono-Regular, Consolas, monospace;
-    letter-spacing: -.07em;
-  }
-
-  header > p:last-child {
-    max-width: 45rem;
-    margin-bottom: 0;
-    color: var(--muted);
-    font-size: 1.1rem;
-  }
-
-  h2 {
-    margin: 3.5rem 0 1rem;
-    padding-bottom: .55rem;
-    border-bottom: 1px solid var(--border);
-    color: var(--accent-bright);
-    font-size: 1.6rem;
-    letter-spacing: -.02em;
-  }
-
-  p {
-    max-width: 52rem;
-  }
-
-  a {
-    color: var(--accent);
-    text-underline-offset: .18em;
-  }
-
-  a:hover {
-    color: var(--accent-bright);
-  }
-
-  .downloads {
+  header, nav, .toolbar, #tabs, .checks, footer {
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
-    gap: .75rem;
-    margin: 1.75rem 0;
+    gap: .6rem 1rem;
   }
 
-  .downloads a {
-    display: inline-block;
-    padding: .65rem 1rem;
-    border: 1px solid var(--accent);
-    border-radius: 8px;
-    background: rgba(89, 214, 199, .08);
-    font-weight: 700;
+  header { align-items: baseline; }
+  header a { margin-left: auto; }
+  header, footer, .hint, .caption { color: var(--muted); font-size: .9rem; }
+  .caption { margin: .15rem 0 .9rem; }
+  h1 { margin: 0; color: white; font: bold 2.2rem/1.2 var(--mono); letter-spacing: -.05em; }
+  h2 { font-size: 1.3rem; margin: 1.5rem 0 .6rem; }
+  section { scroll-margin-top: 20rem; }
+  p { max-width: 50rem; margin: .6rem 0; }
+  a, summary { color: var(--accent); text-underline-offset: .2em; }
+  a:hover, summary:hover { color: white; }
+  summary { cursor: pointer; }
+  details[open] > summary { margin-bottom: .6rem; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  nav {
+    border-bottom: 1px solid var(--border);
+    gap: 1.6rem;
+    margin-bottom: 1.1rem;
+  }
+
+  nav a {
+    padding: .5rem 0;
+    color: var(--muted);
+    border-bottom: 2px solid transparent;
     text-decoration: none;
+    font-weight: 600;
   }
 
-  .downloads a:hover {
-    background: rgba(89, 214, 199, .16);
-  }
+  nav a[aria-current] { color: var(--accent); border-color: currentColor; }
+  footer { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+  footer details[open] { flex-basis: 100%; }
+  footer small { flex-basis: 100%; font-size: .85rem; }
+  .note { color: #f6c575; font-size: .9rem; }
 
-  code {
-    padding: .15em .4em;
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    background: var(--code);
-    color: var(--warm);
-    font-size: .9em;
-  }
-
+  code { color: #f6cf92; font: .94em var(--mono); overflow-wrap: anywhere; }
   pre {
-    overflow-x: auto;
-    padding: 1.35rem;
-    border: 1px solid var(--border);
-    border-left: 4px solid var(--accent);
-    border-radius: 10px;
+    overflow: auto;
+    padding: 1rem;
     background: var(--code);
-    color: #c9d7e7;
-    font: .88rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+    border: 1px solid var(--border);
+    border-radius: .4rem;
+    font: .875rem/1.5 var(--mono);
     tab-size: 4;
   }
+  pre code { color: inherit; font: inherit; }
+  table { border-collapse: collapse; font-size: .94rem; }
+  th, td { padding: .4rem 1rem .4rem 0; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); }
 
-  pre code {
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-  }
-
-  .note {
-    padding: 1rem 1.2rem;
-    border-radius: 8px;
-    background: rgba(243, 185, 95, .1);
-    color: #f8d89e;
-  }
-
-  footer {
-    margin-top: 4rem;
-    padding-top: 1.25rem;
-    border-top: 1px solid var(--border);
-    color: var(--muted);
-    font-size: .9rem;
-  }
-
-  @media (max-width: 600px) {
-    main {
-      width: min(100% - 1.2rem, 980px);
-      padding-top: .6rem;
-    }
-
-    header {
-      padding: 1.5rem;
-      border-radius: 12px;
-    }
-
-    pre {
-      margin-inline: -.1rem;
-      padding: 1rem;
-      font-size: .78rem;
-    }
-  }
-
-  /* The generator */
-
-  .generator {
-    display: grid;
-    gap: 1.1rem;
-    padding: 1.5rem;
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    background: var(--surface);
-  }
-
-  .fields {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-    gap: .9rem 1.1rem;
-    align-items: end;
-  }
-
-  label {
-    display: grid;
-    gap: .3rem;
-    color: var(--muted);
-    font-size: .85rem;
-    font-weight: 650;
-  }
-
-  input[type="text"],
-  input[type="number"],
-  select {
+  /* Keep the CRC parameters together and the output controls on a separate row. */
+  .generator, .fields, label { display: grid; min-width: 0; }
+  .generator { gap: .7rem; }
+  .fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem 1rem; }
+  .parameters { grid-template-columns: .55fr repeat(3, 1fr); }
+  label { gap: .2rem; font-size: .9rem; color: var(--muted); }
+  input, select, button { border: 1px solid var(--border); border-radius: .35rem; color: var(--text); }
+  input, select {
+    min-width: 0;
     width: 100%;
-    padding: .5rem .65rem;
-    border: 1px solid var(--border);
-    border-radius: 7px;
+    padding: .42rem .55rem;
     background: var(--code);
-    color: var(--text);
-    font: .95rem ui-monospace, SFMono-Regular, Consolas, monospace;
+    font: 1rem var(--mono);
   }
-
-  input:focus,
-  select:focus,
-  button:focus-visible,
-  summary:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-
-  label.check {
-    display: flex;
-    gap: .55rem;
-    align-items: center;
-    color: var(--text);
-    font-size: .95rem;
-    font-weight: 500;
-  }
-
-  label.check input {
-    width: 1.05rem;
-    height: 1.05rem;
-    accent-color: var(--accent);
-  }
-
-  details {
-    display: grid;
-    gap: .9rem;
-  }
-
-  summary {
-    color: var(--accent);
-    font-weight: 650;
-    cursor: pointer;
-  }
-
-  details[open] summary {
-    margin-bottom: .9rem;
-  }
-
-  .hint {
-    margin: 0;
-    color: var(--muted);
-    font-size: .92rem;
-  }
-
-  .status {
-    padding: .8rem 1rem;
-    border-radius: 8px;
-    background: rgba(89, 214, 199, .08);
-    color: var(--accent-bright);
-  }
-
-  .status.error {
-    background: rgba(243, 110, 95, .12);
-    color: #ffb4a8;
-  }
-
-  .tabs {
+  label.check { display: flex; align-items: center; gap: .45rem; color: var(--text); }
+  input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
+  .generator details, .output details { font-size: .9rem; }
+  .generator details .check { margin-top: .65rem; }
+  .checks { gap: .6rem 1.5rem; }
+  .generator .hint { margin: 0; }
+  .generator .hint::first-letter { text-transform: uppercase; }
+  #status { color: var(--accent); font: .95rem/1.5 var(--mono); overflow-wrap: anywhere; }
+  #status.error { color: #ffaba2; }
+  .result {
     display: flex;
     flex-wrap: wrap;
-    gap: .45rem;
-    align-items: center;
-    margin-top: 1.5rem;
+    align-items: baseline;
+    gap: .25rem 1rem;
+    margin: 1rem 0;
+    padding-top: .75rem;
+    border-top: 1px solid var(--border);
   }
-
-  .tabs .spacer {
-    flex: 1;
-  }
-
+  .result details { color: var(--muted); font-size: .9rem; }
+  .result details[open] { flex-basis: 100%; }
+  .result summary { color: var(--muted); }
+  .toolbar, #tabs { gap: .4rem; }
+  #tabs { margin-right: auto; }
   button {
-    padding: .45rem .85rem;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--surface-raised);
-    color: var(--text);
-    font: 650 .88rem system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: .45rem .8rem;
+    background: var(--surface);
+    font: 500 .9rem system-ui, sans-serif;
     cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+  button:hover:enabled { border-color: var(--accent); }
+  button:disabled, .output.stale { opacity: .5; }
+  button[aria-selected="true"] { color: var(--accent); border-color: var(--accent); }
+  #download-file { background: var(--accent); color: var(--code); font-weight: 600; }
+  #download-file:hover:enabled { background: #9deee0; }
+  #source { max-height: 34rem; margin: .5rem 0; }
+  #command { white-space: pre-wrap; }
+  select { text-overflow: ellipsis; }
+
+  @media (max-width: 46rem) {
+    main { padding-top: .9rem; }
+    header { gap: .5rem; }
+    h1 { font-size: clamp(1.4rem, 7vw, 1.65rem); }
+    nav { gap: .3rem; justify-content: space-between; font-size: .87rem; }
+    .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
+    .choices { grid-template-columns: 1fr 1.35fr 1fr; }
+    input, select { padding-inline: .3rem; }
+    .checks { gap: .75rem; }
+    #tabs { flex-basis: 100%; }
+    button { font-size: .84rem; padding: .45rem .6rem; }
+    pre { padding: .7rem; font-size: .8rem; }
+    th, td { font-size: .85rem; padding-right: .4rem; }
   }
 
-  button:hover:enabled {
-    border-color: var(--accent);
+  @media (max-width: 24rem) {
+    main { width: calc(100% - 1.25rem); }
+    nav { font-size: .82rem; }
+    nav span { display: none; }
+    .choices { grid-template-columns: 1fr 1.4fr; }
+    .checks { gap: .5rem; }
+    button { padding-inline: .4rem; }
   }
-
-  button:disabled {
-    opacity: .45;
-    cursor: default;
-  }
-
-  button[aria-selected="true"] {
-    border-color: var(--accent);
-    background: rgba(89, 214, 199, .16);
-    color: var(--accent-bright);
-  }
-
-  .output pre {
-    max-height: 38rem;
-    margin-top: .6rem;
-  }
-
-  /* The last good output, while the form has an error */
-  .output.stale {
-    opacity: .4;
-  }
-</style></head>
+</style>
+<noscript><style>#generate > :not(noscript) { display: none; }</style></noscript>
+</head>
 
 <body>
 <main>
 <header>
-<p class="eyebrow">C99 code generator · GPLv3</p>
-
 <h1>universal_crc</h1>
-
-<p>
-universal_crc generates portable, optimized C99 code that calculates a CRC: any width from 1 to
-64 bits, any polynomial, and all the parameters of the
-<a href="https://reveng.sourceforge.io/crc-catalogue/">CRC catalogue</a>. Generate the code right here
-in your browser, or download the tool.
-</p>
+<span>@VERSION@</span>
+<a href="https://github.com/dmcgougan/universal_crc">GitHub</a>
 </header>
-
+<p class="caption">Generate portable, high-performance C99 and Rust code for CRCs from 1 to 64 bits.</p>
 @PREVIEW@
 
-<h2 id="generate">Generate code</h2>
+<nav aria-label="Sections">
+<a href="#generate">Generator</a>
+<a href="#download">Usage</a>
+<a href="#performance">Performance</a>
+<a href="#help">CLI<span> reference</span></a>
+</nav>
 
+<section id="generate" aria-label="Generator">
+<noscript>
+<p class="note">The online generator needs JavaScript. You can also download the command-line tool below.</p>
+</noscript>
 <form class="generator" id="generator" autocomplete="off">
 <label>Model
 <select id="model"><option value="">Custom</option></select>
 </label>
 
-<div class="fields">
-<label>Width in bits (width)
+<div class="fields parameters">
+<label>Width (bits)
 <input type="number" id="width" min="1" max="64" value="32">
 </label>
-<label>Polynomial (poly)
+<label>Polynomial
 <input type="text" id="poly" spellcheck="false" value="0x04c11db7">
 </label>
-<label>Initial value (init)
+<label>Initial value
 <input type="text" id="init" spellcheck="false" value="0xffffffff">
 </label>
-<label>Final XOR (xorout)
+<label>Final XOR
 <input type="text" id="xorout" spellcheck="false" value="0xffffffff">
 </label>
 </div>
 
-<div class="fields">
-<label class="check"><input type="checkbox" id="refin" checked> Reflect input (refin)</label>
-<label class="check"><input type="checkbox" id="refout" checked> Reflect output (refout)</label>
+<div class="checks">
+<label class="check"><input type="checkbox" id="refin" checked> Reflect input</label>
+<label class="check"><input type="checkbox" id="refout" checked> Reflect output</label>
 </div>
 
-<div class="fields">
+<div class="fields choices">
+<label>Language
+<select id="language">
+<option value="c">C99</option>
+<option value="rust">Rust</option>
+</select>
+</label>
 <label>Algorithm
 <select id="algorithm"></select>
 </label>
-<label id="interleave-field">CRCs at once (interleave)
+<label id="interleave-field">Interleave
 <select id="interleave">
 <option>1</option><option>2</option><option>3</option><option selected>4</option>
 <option>5</option><option>6</option><option>7</option><option>8</option>
@@ -382,81 +239,122 @@ in your browser, or download the tool.
 <details>
 <summary>More options</summary>
 <div class="fields">
-<label>Name of functions and files
+<label><span id="name-label">Function and file prefix</span>
 <input type="text" id="name" spellcheck="false" value="crc">
 </label>
-<label>C type of the CRC
+<label id="crc-type-field">CRC type
 <input type="text" id="crc-type" spellcheck="false" placeholder="smallest uintN_t">
 </label>
-<label>C type of table entries
+<label id="table-type-field">Table entry type
 <input type="text" id="table-type" spellcheck="false" placeholder="the CRC type">
 </label>
 </div>
-<label class="check"><input type="checkbox" id="test"> Also generate a test program</label>
+<label class="check"><input type="checkbox" id="test"> Include tests</label>
 </details>
 </form>
 
-<p class="status" id="status" role="status">Loading the generator…</p>
-
-<p>Command line: <code id="command"></code></p>
+<div class="result">
+<span id="status" role="status">Loading the generator…</span>
+<details id="check-details" hidden>
+<summary>Check details</summary>
+<p>The check value is the CRC of the ASCII string <code>123456789</code>.</p>
+<p id="aliases"></p>
+</details>
+</div>
 
 <div class="output" id="output">
-<div class="tabs">
-<span id="tabs" role="tablist"></span>
-<span class="spacer"></span>
+<div class="toolbar">
+<div id="tabs" role="tablist" aria-label="Generated files"></div>
 <button type="button" id="copy" disabled>Copy</button>
 <button type="button" id="download-file" disabled>Download file</button>
-<button type="button" id="download-all" disabled>Download all (.zip)</button>
+<button type="button" id="download-all" disabled>Download ZIP</button>
 </div>
-<pre><code id="code"></code></pre>
+<pre id="source" role="tabpanel" tabindex="0"><code id="code"></code></pre>
+<details>
+<summary>Equivalent command line</summary>
+<pre><code id="command"></code></pre>
+</details>
 </div>
+<p class="hint">Generated code is free to use without conditions, including in commercial products.</p>
+</section>
 
-<noscript>
-<p class="note">The generator needs JavaScript. You can also download the tool below.</p>
-</noscript>
+<section id="download" aria-label="Usage">
+<h2>Build the generator</h2>
+<p>Download <a href="universal_crc.c?v=@ASSETS@" download>universal_crc.c (@VERSION@)</a>
+and compile it with any C99 compiler. The output directory must already exist.</p>
+<pre><code>cc -Os -o universal_crc universal_crc.c
+mkdir -p src</code></pre>
 
-<h2 id="download">Download</h2>
-
-<p class="downloads">
-<a href="universal_crc.c" download>universal_crc.c · @VERSION@ source</a>
-<a href="https://github.com/dmcgougan/universal_crc">GitHub repository</a>
-</p>
-
-<p>
-Compile it with any C99 compiler: <code>cc -O2 -o universal_crc universal_crc.c</code>. Then, for
-example, <code>universal_crc --model=CRC-32 --algorithm=clmul -o src</code> writes
-<code>src/crc.h</code> and <code>src/crc.c</code>. Use them like this:
-</p>
-
+<h2>C99</h2>
+<p>Generate <code>crc.h</code> and <code>crc.c</code>. Add <code>--test</code> to include
+a test program that checks the result against the reference implementation.</p>
+<pre><code>./universal_crc -m CRC-32 -a clmul --test -o src
+cc -O2 -o crc_test src/crc.c src/crc_test.c
+./crc_test</code></pre>
+<p>Compile <code>crc.c</code> with your program. The header works with C++ too.</p>
 <pre><code>#include "crc.h"
 
-uint32_t crc = crc_calc(data, len);       /* all at once */
+uint32_t result = crc_calc(data, len);
 
-uint32_t crc = crc_init();                /* or in pieces */
-crc = crc_update(crc, part1, len1);
-crc = crc_update(crc, part2, len2);
-crc = crc_final(crc);</code></pre>
+/* For streaming input */
+uint32_t state = crc_init();
+state = crc_update(state, part1, len1);
+state = crc_update(state, part2, len2);
+result = crc_final(state);</code></pre>
+<p>The generated C uses <code>&lt;stdint.h&gt;</code> types and works with either byte order.</p>
 
+<h2>Rust</h2>
+<p>Generate a dependency-free <code>no_std</code> module. With <code>--test</code>,
+the tests are part of <code>crc.rs</code>.</p>
+<pre><code>./universal_crc --language=rust -m CRC-32 -a clmul --test -o src
+rustc --edition=2021 --test src/crc.rs -o crc_test
+./crc_test</code></pre>
+<p>Declare <code>mod crc;</code> in <code>src/main.rs</code> or <code>src/lib.rs</code>.
+Pass byte slices to the generated functions.</p>
+<pre><code>let result = crc::calc(data);
+
+// For streaming input
+let state = crc::update(crc::init(), part1);
+let result = crc::finalize(crc::update(state, part2));</code></pre>
+
+<h2>Older versions</h2>
+<p><a href="/v1_3a/universal_crc.c">universal_crc 1.3a</a> (2011) uses a different command line.</p>
+</section>
+
+<section id="performance" aria-label="Performance">
+<h2>Choosing an algorithm</h2>
+<table>
+<thead><tr><th>Target</th><th>Algorithm</th><th>Table entries</th></tr></thead>
+<tbody>
+<tr><td>x86-64 or ARM64 with carry-less multiplication</td><td><code>clmul</code></td><td>4096</td></tr>
+<tr><td>Other out-of-order 64-bit CPUs</td><td><code>interleaved</code></td><td>4096</td></tr>
+<tr><td>32-bit or in-order CPUs</td><td><code>word</code> or <code>byte</code></td><td>1024 or 256</td></tr>
+<tr><td>Limited table space</td><td><code>nibble2</code> or <code>nibble</code></td><td>32 or 16</td></tr>
+<tr><td>No table</td><td><code>bitwise</code></td><td>0</td></tr>
+</tbody>
+</table>
+<p class="hint">The online generator defaults to <code>clmul</code>, the CLI to <code>byte</code>.
+With <code>--interleave=1</code>, both <code>clmul</code> and <code>interleaved</code> use
+2048 entries. Accelerated Rust <code>clmul</code> also uses 2048 at levels 4–8.</p>
+
+<h2>Hardware acceleration</h2>
+<p><code>clmul</code> uses the <code>interleaved</code> code for inputs shorter than 64 bytes
+and when hardware acceleration is unavailable.</p>
+<p><strong>C99</strong> checks for PCLMULQDQ at run time on x86-64 with GCC or Clang.
+On 64-bit ARM it uses PMULL when the compiler targets it (<code>-march=armv8-a+crypto</code>
+or by default on Apple CPUs). Otherwise Clang 19 or later checks for PMULL at run time.</p>
+<p><strong>Rust</strong> selects acceleration at compile time. Enable
+<code>-C target-feature=+pclmulqdq</code> on x86-64 or <code>-C target-feature=+aes</code>
+on ARM64 only if every target CPU supports it. The default x86-64 build uses the table fallback.</p>
+
+<h2>Benchmarks</h2>
 <p>
-The generated code is plain C99 with <code>&lt;stdint.h&gt;</code> types. It works on any CPU and
-byte order without configuration, passes the undefined behaviour sanitizer, compiles without warnings
-under <code>-Wall -Wextra -Wconversion -Wsign-conversion</code>, and can be included from C++.
+Generated C was measured with <code>test/perf.sh</code> on an Intel Core i3-10100
+using GCC 15.2 and <code>-O2</code>. The columns give CRC widths. The suffix r means reflected.
+For comparison, zlib's <code>crc32()</code> computes CRC-32/ISO-HDLC.
 </p>
 
-<p>
-The source of version 1.3a from 2011, with its different command line, is still available:
-<a href="/v1_3a/universal_crc.c">universal_crc.c 1.3a</a>.
-</p>
-
-<h2 id="performance">Performance</h2>
-
-<p>
-Measured with <code>test/perf.sh</code> on an Intel Core i3-10100 with gcc 15.2 and
-<code>-O2</code>. The columns are CRC widths; r means reflected. zlib's <code>crc32()</code>,
-which is CRC-32/ISO-HDLC, is shown for comparison.
-</p>
-
-<p>Throughput on 64 KiB buffers in GB/s (higher is better):</p>
+<p>Throughput on 64 KiB buffers in GB/s (higher is better)</p>
 
 <pre>
                   8     16   16 r     32   32 r     64   64 r
@@ -470,7 +368,7 @@ clmul         22.63  22.65  27.16  22.55  27.03  22.58  27.06
 zlib                                       4.51
 </pre>
 
-<p>Time of one call on 64-byte buffers in ns (lower is better):</p>
+<p>Time of one call on 64-byte buffers in ns (lower is better)</p>
 
 <pre>
                   8     16   16 r     32   32 r     64   64 r
@@ -485,8 +383,21 @@ zlib                                       97.5
 </pre>
 
 <p>
+<strong>Rust CRC-32/ISO-HDLC</strong> with <code>clmul</code> on the same CPU,
+measured with <code>test/perf.c</code> through a C ABI wrapper (rustc 1.93.1).
+</p>
+
+<pre>
+Compiler flags                        64 KiB     64 bytes
+-O                                  4.8 GB/s      17.1 ns
+-O -C target-feature=+pclmulqdq     28.8 GB/s       9.7 ns
+</pre>
+
+<details>
+<summary>How interleaving and folding work</summary>
+<p>
 <code>interleaved</code> calculates several CRCs at once on interleaved 64-bit words and combines
-them at the end: the interleaved word-by-word CRC described by Andrew Kadatch and Bob Jenkins in
+them at the end. See Andrew Kadatch and Bob Jenkins in
 <em>Everything we know about CRC but afraid to forget</em> (2010). An out-of-order CPU can then do
 many table lookups at the same time. Words left over, and buffers too short to interleave, are
 added 8 bytes at a time, so it is also fast on short buffers.
@@ -494,51 +405,40 @@ added 8 bytes at a time, so it is also fast on short buffers.
 
 <p>
 <code>clmul</code> uses carry-less multiplication, as described by Vinodh Gopal et al. in <em>Fast
-CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction</em> (Intel, 2009): a 128-bit
+CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction</em> (Intel, 2009). A 128-bit
 block of the message, multiplied by a constant, moves forward over the data that follows it without
-changing the CRC. It uses PCLMULQDQ on x86-64 with GCC or Clang, checked when the program runs, and
-PMULL on 64-bit ARM when the compiler targets it (<code>-march=armv8-a+crypto</code>, or by default
-on Apple CPUs) or, with Clang 19 or later, checked when the program runs. Elsewhere, and for short
-data, it uses the <code>interleaved</code> code.
+changing the CRC.
 </p>
+</details>
+</section>
 
-<p class="note">
-32-bit and in-order CPUs, such as most microcontrollers, cannot run many lookups at once and pay
-more for the 64-bit arithmetic and the larger table, so <code>word</code> or <code>byte</code>
-suits them better. Use <code>bitwise</code>, <code>nibble</code> or <code>nibble2</code> where
-memory is tight.
-</p>
-
-<h2 id="help">Help text</h2>
-
+<section id="help" aria-label="CLI reference">
+<h2>Command-line examples</h2>
+<p>List the built-in <a href="https://reveng.sourceforge.io/crc-catalogue/">CRC catalogue</a>
+models, generate a Rust module for CRC-32C, or specify a custom CRC in hexadecimal.</p>
+<pre><code>./universal_crc --list-models
+./universal_crc --language=rust -m CRC-32C -a clmul -o .
+./universal_crc --width=16 --poly=1021 --init=ffff -a byte</code></pre>
+<h2>Options and algorithms</h2>
 <pre>
 @HELP@
 </pre>
-
-<h2 id="license">License</h2>
-
-<p>
-universal_crc is free software, licensed under the GNU General Public License, version 3.
-</p>
-
-<p>
-The code it generates is not covered by the GPL. It is free to use, copy, modify and distribute for
-any purpose, without conditions, including in closed-source and commercial products. Each generated
-file says so.
-</p>
-
-<h2 id="contact">Contact</h2>
-
-<p>
-Bug reports and feedback are highly welcome: <a href="mailto:danjel@mcgougan.se">danjel@mcgougan.se</a>
-</p>
+</section>
 
 <footer>
-universal_crc @VERSION@ · Copyright © 2011–2026 Danjel McGougan
+<a href="universal_crc.c?v=@ASSETS@" download>Download generator</a>
+<details id="license">
+<summary>License</summary>
+<p>The generator is licensed under the GNU General Public License, version 3.
+You may use, copy, modify and distribute the generated code for any purpose without
+conditions, including in closed-source and commercial products.</p>
+</details>
+<a id="contact" href="mailto:danjel@mcgougan.se">Contact</a>
+<a href="https://github.com/dmcgougan/universal_crc">GitHub</a>
+<small>universal_crc @VERSION@ · Copyright © 2011–2026 Danjel McGougan</small>
 </footer>
 </main>
 
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=@ASSETS@"></script>
 </body>
-
 </html>

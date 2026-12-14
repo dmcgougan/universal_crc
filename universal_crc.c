@@ -1,5 +1,5 @@
 /*
- * universal_crc - CRC C code generator
+ * universal_crc - CRC code generator for C99 and Rust
  *
  * Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>
  *
@@ -51,7 +51,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VERSION "2.1"
+#define VERSION "2.2"
+#define AUTHOR "Danjel McGougan"
+#define CONTACT AUTHOR " <danjel@mcgougan.se>"
 
 typedef uint64_t reg_t;
 
@@ -379,8 +381,8 @@ struct gen {
     const char *name;           /* prefix of identifiers and file names */
     char upper[64];             /* name in upper case, for macros */
     char table[64];             /* name of the table */
-    const char *crc_type;       /* C type of the CRC value */
-    const char *tab_type;       /* C type of the table entries */
+    const char *crc_type;       /* generated register type */
+    const char *tab_type;       /* generated table entry type */
     bool custom_type;           /* crc_type is user-defined, may be wider */
     bool custom_table;          /* tab_type is user-defined, may be wider */
     unsigned int tbits;         /* bits in the natural CRC type: 8, 16, 32 or 64 */
@@ -389,6 +391,7 @@ struct gen {
     reg_t tmask;                /* mask of tbits bits */
     unsigned int interleave;    /* CRCs calculated at once by interleaved */
     bool test;
+    bool rust;
     bool stdout_mode;           /* all files concatenated on stdout */
     const char *command;        /* canonical command line */
 };
@@ -420,9 +423,9 @@ static const struct gen *current;
  * Returns a copy of fmt, to free, with these placeholders replaced:
  *   ${name}        prefix of the identifiers, such as crc
  *   ${NAME}        the prefix in upper case, for macros
- *   ${type}        C type of the CRC
+ *   ${type}        generated register type
  *   ${table}       name of the table
- *   ${table_type}  C type of the table entries
+ *   ${table_type}  table entry type for C
  */
 static char *expand(const char *fmt)
 {
@@ -530,7 +533,8 @@ static void free_strings(void)
  * Output of generated code, indented by the braces that are open: a line
  * that ends with { opens a block, and one that starts with } closes it.
  * Tabs at the start of a line add to the indentation, for continued lines.
- * Preprocessor lines are not indented, nor is the inside of extern "C" { }.
+ * Rust array literals also open blocks. C preprocessor lines and the inside
+ * of extern "C" { } are not indented.
  */
 static FILE *out;
 static char *out_line;          /* the line being written */
@@ -548,7 +552,7 @@ static void write_line(void)
     if (strstr(text, "${")) {
         fail("internal error: placeholder in an argument of emit(): %s", text);
     }
-    if (text[0] == '}') {
+    if (text[0] == '}' || (current->rust && text[0] == ']')) {
         if (depth > 0) {
             depth--;
         } else if (extern_c) {
@@ -557,13 +561,13 @@ static void write_line(void)
             fail("internal error: unbalanced } in the generated code");
         }
     }
-    if (text[0] && text[0] != '#') {
+    if (text[0] && (current->rust || text[0] != '#')) {
         for (i = 0; i < depth + tabs; i++) {
-            fputc('\t', out);
+            fputs(current->rust ? "    " : "\t", out);
         }
     }
     fprintf(out, "%s\n", text);
-    if (len > 0 && text[len - 1] == '{') {
+    if (len > 0 && (text[len - 1] == '{' || (current->rust && text[len - 1] == '['))) {
         if (!strcmp(text, "extern \"C\" {")) {
             extern_c = true;
         } else {
@@ -627,7 +631,7 @@ static const char *cast(const struct gen *g, const char *expr)
 /* The register shifted left; see the type rules above */
 static const char *crc_shl(const struct gen *g, unsigned int n)
 {
-    if (g->custom_type && g->tbits < 64) {
+    if (g->custom_type) {
         return str("((crc << %u) & %s)", n, rconst(g, g->tmask));
     }
     if (g->custom_table && g->tbits < 32) {
@@ -753,15 +757,21 @@ static void emit_values(const reg_t *values, unsigned int count, unsigned int di
     }
 }
 
-static void emit_table(const struct gen *g)
+/* Rust can put the interleaved lookups in a separately compiled table. */
+static void emit_table_parts(const struct gen *g, unsigned int first, unsigned int count)
 {
     struct table_layout l = table_layout(g);
     unsigned int entries = 1u << l.value_bits;
     reg_t values[256];
     unsigned int part, i;
 
-    emit("const ${table_type} ${table}[%u] = {\n", table_size(g));
-    for (part = 0; part < l.parts; part++) {
+    if (g->rust) {
+        emit("#[rustfmt::skip]\n"
+             "static TABLE: [${type}; %u] = [\n", count * entries);
+    } else {
+        emit("const ${table_type} ${table}[%u] = {\n", table_size(g));
+    }
+    for (part = first; part < first + count; part++) {
         if (l.parts > 1) {
             unsigned int zeros = part_zero_bits(l, part);
             const char *what = l.value_bits == 4 ? "nibble" : "byte";
@@ -771,16 +781,17 @@ static void emit_table(const struct gen *g)
             } else if (l.value_bits == 4) {
                 emit("\n/* %s followed by %u zero bits */\n", what, zeros);
             } else {
-                emit("\n/* %s followed by %u zero byte%s */\n", what, zeros / 8,
+                emit("%s/* %s followed by %u zero byte%s */\n", part == first ? "" : "\n",
+                     what, zeros / 8,
                      zeros > 8 ? "s" : "");
             }
         }
         for (i = 0; i < entries; i++) {
             values[i] = table_entry(g, i, l.value_bits, part_zero_bits(l, part));
         }
-        emit_values(values, entries, g->tbits / 4, part + 1 < l.parts);
+        emit_values(values, entries, g->tbits / 4, part + 1 < first + count);
     }
-    emit("};\n");
+    emit(g->rust ? "];\n" : "};\n");
 }
 
 /* The body of name_next(): add one byte to the CRC */
@@ -795,7 +806,8 @@ static void emit_next_body(const struct gen *g)
         if (m->refin || t == 8) {
             emit("crc ^= byte;\n");
         } else if (t == 16 && !g->custom_type) {
-            emit("crc ^= (uint16_t)(byte << 8);\n");
+            /* Promote to unsigned before shifting on targets with 16-bit int. */
+            emit("crc ^= (uint16_t)((uint16_t)byte << 8);\n");
         } else {
             emit("crc ^= (${type})byte << %u;\n", t - 8);
         }
@@ -934,9 +946,9 @@ static void emit_word_step(const struct gen *g, unsigned int first_part)
         e = str("%s%s%s", e, lookup(first_part + 7 - k, register_byte(g, "c", 64, k)),
                 k < 7 ? " ^\n\t" : "");
     }
-    if (g->tbits == 64) {
+    if (g->tbits == 64 && !g->narrow) {
         emit("return\n\t%s;\n", e);
-    } else if (g->m.refin) {
+    } else if (g->tbits == 64 || g->m.refin) {
         emit("return (uint64_t)(\n\t%s);\n", e);
     } else {
         emit("return (uint64_t)(\n\t%s) << %u;\n", e, 64 - g->tbits);
@@ -1104,13 +1116,13 @@ static const char *clmul_constants(const struct gen *g, unsigned int distance)
 {
     const struct model *m = &g->m;
 
-    if (m->refin) {
-        return str("${name}_v128_make(%s, %s)",
-                   hex(reflect(xpow_mod(m, distance - 1), 64), 16),
-                   hex(reflect(xpow_mod(m, distance + 63), 64), 16));
+    reg_t hi = m->refin ? reflect(xpow_mod(m, distance - 1), 64) : xpow_mod(m, distance + 64);
+    reg_t lo = m->refin ? reflect(xpow_mod(m, distance + 63), 64) : xpow_mod(m, distance);
+
+    if (g->rust) {
+        return str("0x%016" PRIx64 "%016" PRIx64, hi, lo);
     }
-    return str("${name}_v128_make(%s, %s)", hex(xpow_mod(m, distance + 64), 16),
-               hex(xpow_mod(m, distance), 16));
+    return str("${name}_v128_make(%s, %s)", hex(hi, 16), hex(lo, 16));
 }
 
 /*
@@ -1358,6 +1370,16 @@ static void emit_final_body(const struct gen *g)
     }
 }
 
+static void emit_notice(void)
+{
+    emit(" * Code generated with universal_crc version " VERSION " by " AUTHOR "\n"
+         " * https://www.mcgougan.se/universal_crc\n"
+         " *\n"
+         " * This generated code is free to use, copy, modify and distribute for\n"
+         " * any purpose, without conditions. It is provided as is, without\n"
+         " * warranty of any kind.\n");
+}
+
 static void emit_header_comment(const struct gen *g)
 {
     const struct model *m = &g->m;
@@ -1365,7 +1387,7 @@ static void emit_header_comment(const struct gen *g)
     unsigned int digits = (m->width + 3) / 4;
     size_t i;
 
-    emit("/*\n * ${name}.h\n *\n");
+    emit("/*\n * ${name}.%s\n *\n", g->rust ? "rs" : "h");
     if (e) {
         emit(" * %s", e->name);
         if (*e->aliases) {
@@ -1377,10 +1399,8 @@ static void emit_header_comment(const struct gen *g)
         }
         emit("\n *\n");
     }
-    emit(" * Generated by universal_crc " VERSION ". This generated code is free to use,\n"
-         " * copy, modify and distribute for any purpose, without conditions. It is\n"
-         " * provided as is, without warranty of any kind.\n"
-         " *\n"
+    emit_notice();
+    emit(" *\n"
          " * Command line:\n");
     emit(" *   %s\n *\n", g->command);
     emit(" * CRC parameters, as named in the CRC catalogue\n"
@@ -1398,6 +1418,16 @@ static void emit_header_comment(const struct gen *g)
         if (algorithms[i].algo == g->algo) {
             emit(" * Algorithm: %s, %s\n *\n", algorithms[i].name, algorithms[i].description);
         }
+    }
+    if (g->rust) {
+        if (g->algo == ALGO_CLMUL) {
+            emit(" * Rust selects acceleration at compile time. Enable pclmulqdq on x86-64\n"
+                 " * or aes on ARM64. Other targets use the interleaved implementation.\n *\n");
+        }
+        emit(" * Use calc(data) or pass the state from init() through update() or next()\n"
+             " * and call finalize(state) once. All functions use core only.\n"
+             " */\n\n");
+        return;
     }
     emit(" * Usage, all at once:\n"
          " *   ${type} crc = ${name}_calc(data, len);\n"
@@ -1474,14 +1504,17 @@ static void emit_source(const struct gen *g)
     bool interleaved = g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL;
     bool clmul = g->algo == ALGO_CLMUL;
 
-    emit("/*\n * ${name}.c\n *\n"
-         " * Generated by universal_crc " VERSION "; free to use without conditions,\n"
-         " * see ${name}.h.\n */\n\n");
+    emit("/*\n * ${name}.c\n");
+    if (!g->stdout_mode) {
+        emit(" *\n");
+        emit_notice();
+    }
+    emit(" */\n\n");
     emit_include(g);
     emit("\n");
 
     if (table_size(g)) {
-        emit_table(g);
+        emit_table_parts(g, 0, table_layout(g).parts);
         emit("\n");
     }
 
@@ -1606,46 +1639,73 @@ static unsigned int test_lengths(const struct gen *g)
     }
 }
 
-static void emit_test(const struct gen *g)
+static void test_data(const struct model *m, uint8_t *data, unsigned int size)
+{
+    uint64_t state = m->width ^ m->poly * 3 ^ m->init * 5 ^ m->xorout * 7 ^
+                     (uint64_t)m->refin << 62 ^ (uint64_t)m->refout << 63;
+    unsigned int i;
+
+    for (i = 0; i < size; i++) {
+        data[i] = (uint8_t)random_next(&state);
+    }
+}
+
+static void emit_test_vectors(const struct gen *g)
 {
     const struct model *m = &g->m;
     unsigned int lengths = test_lengths(g);
     unsigned int size = TEST_OFFSETS + lengths;
     uint8_t data[TEST_OFFSETS + TEST_MAX_LENGTHS];
     reg_t values[TEST_OFFSETS + TEST_MAX_LENGTHS];
-    uint64_t state = m->width ^ m->poly * 3 ^ m->init * 5 ^ m->xorout * 7 ^
-                     (uint64_t)m->refin << 62 ^ (uint64_t)m->refout << 63;
     unsigned int digits = (m->width + 3) / 4;
     unsigned int i, off, len;
 
+    test_data(m, data, size);
     for (i = 0; i < size; i++) {
-        data[i] = (uint8_t)random_next(&state);
         values[i] = data[i];
     }
 
-    emit("/*\n * ${name}_test.c - checks ${name}.c against the reference implementation\n"
-         " * in universal_crc\n *\n"
-         " * Generated by universal_crc " VERSION "; free to use without conditions,\n"
-         " * see ${name}.h.\n */\n\n");
-    emit("#include <stdio.h>\n\n");
-    emit_include(g);
-    emit("\n");
-
-    emit("static const uint8_t test_data[%u] = {\n", size);
+    if (g->rust) {
+        emit("#[rustfmt::skip]\nstatic DATA: [u8; %u] = [\n", size);
+    } else {
+        emit("static const uint8_t test_data[%u] = {\n", size);
+    }
     emit_values(values, size, 2, false);
-    emit("};\n\n");
-
-    emit("/* CRC of test_data[offset] to test_data[offset + length - 1] */\n");
-    emit("static const ${type} expected[%u][%u] = {\n", TEST_OFFSETS, lengths);
+    if (g->rust) {
+        emit("];\n\n#[rustfmt::skip]\nstatic EXPECTED: [[${type}; %u]; %u] = [\n", lengths, TEST_OFFSETS);
+    } else {
+        emit("};\n\n/* CRC of test_data[offset] to test_data[offset + length - 1] */\n");
+        emit("static const ${type} expected[%u][%u] = {\n", TEST_OFFSETS, lengths);
+    }
     for (off = 0; off < TEST_OFFSETS; off++) {
         for (len = 0; len < lengths; len++) {
             values[len] = crc_reference(m, data + off, len);
         }
-        emit("{\n");
+        emit(g->rust ? "[\n" : "{\n");
         emit_values(values, lengths, digits, false);
-        emit("}%s\n", off + 1 < TEST_OFFSETS ? "," : "");
+        emit(g->rust ? "]%s\n" : "}%s\n", off + 1 < TEST_OFFSETS ? "," : "");
     }
-    emit("};\n\n");
+    emit(g->rust ? "];\n\n" : "};\n\n");
+}
+
+static void emit_test(const struct gen *g)
+{
+    const struct model *m = &g->m;
+    unsigned int lengths = test_lengths(g);
+    unsigned int digits = (m->width + 3) / 4;
+
+    emit("/*\n * ${name}_test.c - checks ${name}.c against the reference implementation\n"
+         " * in universal_crc\n");
+    if (!g->stdout_mode) {
+        emit(" *\n");
+        emit_notice();
+    }
+    emit(" */\n\n");
+    emit("#include <stdio.h>\n\n");
+    emit_include(g);
+    emit("\n");
+
+    emit_test_vectors(g);
 
     emit("static int errors;\n\n"
          "static void test(int ok, const char *what, size_t offset, size_t length)\n"
@@ -1684,6 +1744,319 @@ static void emit_test(const struct gen *g)
 }
 
 /*
+ * Rust modules. The register layout, tables, folding constants and reference
+ * results are shared with C. The module supplies the namespace for the API.
+ */
+static void emit_rust_next(const struct gen *g)
+{
+    bool right = g->m.refin;
+    unsigned int t = g->tbits;
+    const char *op = right ? ">>" : "<<";
+    const char *poly = rconst(g, right ? reflect(g->m.poly, g->m.width) : g->m.poly << g->shift);
+
+    emit("/// Add one byte to the running state.\n"
+         "#[inline]\n"
+         "pub const fn next(crc: ${type}, byte: u8) -> ${type} {\n");
+    emit(g->algo == ALGO_BITWISE ? "let mut crc = crc ^ " : "let x = crc ^ ");
+    if (t == 8) {
+        emit("byte;\n");
+    } else if (right) {
+        emit("byte as ${type};\n");
+    } else {
+        emit("((byte as ${type}) << %u);\n", t - 8);
+    }
+    switch (g->algo) {
+    case ALGO_BITWISE:
+        emit("let mut i = 0;\n"
+             "while i < 8 {\n"
+             "let bit = crc & %s;\n"
+             "let feedback = if bit != 0 { %s } else { 0 };\n"
+             "crc = (crc %s 1) ^ feedback;\n"
+             "i += 1;\n"
+             "}\n"
+             "crc\n", right ? "1" : rconst(g, (reg_t)1 << (t - 1)), poly, op);
+        break;
+    case ALGO_NIBBLE:
+        for (unsigned int i = 0; i < 2; i++) {
+            emit("%s(x %s 4) ^ TABLE[(%s) as usize]%s\n", i ? "" : "let x = ", op,
+                 right ? "x & 15" : str("x >> %u", t - 4), i ? "" : ";");
+        }
+        break;
+    case ALGO_NIBBLE2:
+        if (t > 8) emit("(x %s 8) ^ ", op);
+        emit("TABLE[(%s) as usize] ^ TABLE[16 + (%s) as usize]\n",
+             right ? "(x >> 4) & 15" : t == 8 ? "x & 15" : str("(x >> %u) & 15", t - 8),
+             right ? "x & 15" : str("x >> %u", t - 4));
+        break;
+    default:
+        if (t == 8) {
+            emit("TABLE[x as usize]\n");
+        } else {
+            emit("(x %s 8) ^ TABLE[(%s) as usize]\n", op,
+                 right ? "x & 255" : str("x >> %u", t - 8));
+        }
+    }
+    emit("}\n\n");
+}
+
+/* Split the input word in message order, so each table index fits in a byte. */
+static void emit_rust_word(const struct gen *g, unsigned int bytes, unsigned int part)
+{
+    const char *endian = g->m.refin ? "le" : "be";
+    unsigned int shift = !g->m.refin && bytes == 8 ? 64 - g->tbits : 0;
+    unsigned int i;
+
+    emit("#[inline]\n"
+         "fn %s(x: u%u) -> %s {\n",
+         part ? "word_skip" : "word", bytes * 8, bytes == 8 ? "u64" : g->crc_type);
+    if (part) {
+        emit_table_parts(g, part, 8);
+        emit("\n");
+    }
+    emit("let b = x.to_%s_bytes();\n", endian);
+    if (bytes == 8 && g->tbits < 64) emit("let crc = ");
+    for (i = 0; i < bytes; i++) {
+        unsigned int base = (bytes - i - 1) * 256;
+        emit("%sTABLE[%sb[%u] as usize]%s\n", i ? "\t^ " : "",
+             base ? str("%u + ", base) : "", i, i + 1 < bytes ? "" :
+             bytes == 8 && g->tbits < 64 ? ";" : "");
+    }
+    if (bytes == 8 && g->tbits < 64) {
+        emit("%s\n", shift ? str("(crc as u64) << %u", shift) : "crc as u64");
+    }
+    emit("}\n\n");
+}
+
+/* Compile-time dispatch keeps the generated module usable without std. */
+#define RUST_X86(i) i "target_arch = \"x86_64\",\n" i "target_feature = \"pclmulqdq\",\n" \
+                    i "target_feature = \"sse2\"\n"
+#define RUST_ARM(i) i "target_arch = \"aarch64\",\n" i "target_feature = \"aes\",\n" \
+                    i "target_feature = \"neon\"\n"
+#define RUST_FEATURES "any(\n\tall(\n" RUST_X86("\t\t") "\t),\n\tall(\n" RUST_ARM("\t\t") "\t)\n)"
+#define RUST_CLMUL "#[cfg(" RUST_FEATURES ")]\n"
+#define RUST_NO_CLMUL "#[cfg(not(" RUST_FEATURES "))]\n"
+
+/* After folding, fewer than 16 bytes remain. Shorter inputs can only
+ * interleave if two groups fit below the folding threshold. */
+static bool rust_skip_only_in_fallback(const struct gen *g)
+{
+    return g->algo == ALGO_CLMUL && 16 * g->interleave >= CLMUL_CUTOFF;
+}
+
+static void emit_rust_interleaved(const struct gen *g)
+{
+    unsigned int n = g->interleave;
+    unsigned int group = n * 8;
+
+    if (n > 1) {
+        if (rust_skip_only_in_fallback(g)) emit(RUST_NO_CLMUL);
+        emit("let data = {\n"
+             "let mut data = data;\n"
+             "if data.len() >= %u {\n"
+             "let mut lanes = [0u64; %u];\n"
+             "lanes[0] = c;\n"
+             "while data.len() >= %u {\n"
+             "let (group, rest) = data.split_at(%u);\n"
+             "for (lane, bytes) in lanes.iter_mut().zip(group.chunks_exact(8)) {\n"
+             "*lane = word_skip(*lane ^ load(bytes));\n"
+             "}\n"
+             "data = rest;\n"
+             "}\n"
+             "let (last, rest) = data.split_at(%u);\n"
+             "c = 0;\n"
+             "for (lane, bytes) in lanes.iter().zip(last.chunks_exact(8)) {\n"
+             "c = word(c ^ *lane ^ load(bytes));\n"
+             "}\n"
+             "data = rest;\n"
+             "}\n"
+             "data\n"
+             "};\n", group * 2, n, group * 2, group, group);
+    }
+    emit("let mut words = data.chunks_exact(8);\n"
+         "for bytes in &mut words {\n"
+         "c = word(c ^ load(bytes));\n"
+         "}\n");
+}
+
+static void emit_rust_clmul(const struct gen *g)
+{
+    const char *endian = g->m.refin ? "le" : "be";
+    unsigned int b = CLMUL_BLOCKS;
+
+    emit(RUST_CLMUL
+         "fn fold(c: u64, data: &[u8]) -> u64 {\n"
+         "#[inline]\n"
+         "fn block(bytes: &[u8]) -> u128 {\n"
+         "u128::from_%s_bytes(bytes.try_into().unwrap())\n"
+         "}\n\n", endian);
+    emit("#[cfg(all(\n" RUST_X86("\t") "))]\n"
+         "#[inline]\n"
+         "fn advance(x: u128, k: u128) -> u128 {\n"
+         "use core::arch::x86_64::*;\n"
+         "// SAFETY: cfg above requires both SSE2 and PCLMULQDQ.\n"
+         "// Both types hold 128 bits with no padding or invalid bit patterns.\n"
+         "unsafe {\n"
+         "let a = core::mem::transmute::<u128, __m128i>(x);\n"
+         "let b = core::mem::transmute::<u128, __m128i>(k);\n"
+         "let lo = _mm_clmulepi64_si128::<0x00>(a, b);\n"
+         "let hi = _mm_clmulepi64_si128::<0x11>(a, b);\n"
+         "core::mem::transmute::<__m128i, u128>(_mm_xor_si128(lo, hi))\n"
+         "}\n"
+         "}\n\n"
+         "#[cfg(all(\n" RUST_ARM("\t") "))]\n"
+         "#[inline]\n"
+         "fn advance(x: u128, k: u128) -> u128 {\n"
+         "use core::arch::aarch64::vmull_p64;\n"
+         "// SAFETY: cfg above requires NEON and AES (including PMULL).\n"
+         "unsafe { vmull_p64(x as u64, k as u64) ^ vmull_p64((x >> 64) as u64, (k >> 64) as u64) }\n"
+         "}\n\n");
+    emit("const GROUP: u128 = %s;\n"
+         "const SINGLE: u128 = %s;\n"
+         "let mut groups = data.chunks_exact(%u);\n"
+         "let mut lanes = [0u128; %u];\n"
+         "lanes[0] = %s;\n"
+         "let first = groups.next().unwrap();\n"
+         "for (lane, bytes) in lanes.iter_mut().zip(first.chunks_exact(16)) {\n"
+         "*lane ^= block(bytes);\n"
+         "}\n"
+         "for group in &mut groups {\n"
+         "for (lane, bytes) in lanes.iter_mut().zip(group.chunks_exact(16)) {\n"
+         "*lane = advance(*lane, GROUP) ^ block(bytes);\n"
+         "}\n"
+         "}\n"
+         "let mut x = lanes[0];\n"
+         "for &lane in &lanes[1..] {\n"
+         "x = advance(x, SINGLE) ^ lane;\n"
+         "}\n"
+         "for bytes in groups.remainder().chunks_exact(16) {\n"
+         "x = advance(x, SINGLE) ^ block(bytes);\n"
+         "}\n"
+         "let bytes = x.to_%s_bytes();\n"
+         "word(word(load(&bytes[..8])) ^ load(&bytes[8..]))\n"
+         "}\n\n", clmul_constants(g, 128 * b), clmul_constants(g, 128), b * 16, b,
+         g->m.refin ? "c as u128" : "(c as u128) << 64", endian);
+}
+
+static void emit_rust_update(const struct gen *g)
+{
+    bool wide = g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL;
+    bool right = g->m.refin;
+    const char *endian = right ? "le" : "be";
+    unsigned int t = g->tbits;
+
+    if (wide) {
+        emit("#[inline]\n"
+             "fn load(bytes: &[u8]) -> u64 {\n"
+             "u64::from_%s_bytes(bytes.try_into().unwrap())\n"
+             "}\n\n", endian);
+        emit_rust_word(g, 8, 0);
+        if (g->interleave > 1) {
+            if (rust_skip_only_in_fallback(g)) emit(RUST_NO_CLMUL);
+            emit_rust_word(g, 8, 8);
+        }
+        if (g->algo == ALGO_CLMUL) emit_rust_clmul(g);
+    } else if (g->algo == ALGO_WORD) {
+        emit_rust_word(g, 4, 0);
+    }
+    emit("/// Add a slice to the running state.\n"
+         "pub fn update(mut crc: ${type}, data: &[u8]) -> ${type} {\n");
+    if (wide) {
+        emit("let mut c = %s;\n", t == 64 ? "crc" :
+             right ? "crc as u64" : str("(crc as u64) << %u", 64 - t));
+        if (g->algo == ALGO_CLMUL) {
+            emit(RUST_CLMUL
+                 "let data = if data.len() >= %u {\n"
+                 "let (blocks, tail) = data.split_at(data.len() & !15);\n"
+                 "c = fold(c, blocks);\n"
+                 "tail\n"
+                 "} else {\n"
+                 "data\n"
+                 "};\n", CLMUL_CUTOFF);
+        }
+        emit_rust_interleaved(g);
+        emit("crc = %s;\n", t == 64 ? "c" :
+             right ? str("c as ${type}") : str("(c >> %u) as ${type}", 64 - t));
+    } else if (g->algo == ALGO_WORD) {
+        emit("let mut words = data.chunks_exact(4);\n"
+             "for bytes in &mut words {\n"
+             "let x = u32::from_%s_bytes(bytes.try_into().unwrap());\n", endian);
+        if (t == 64) {
+            emit("crc = (crc %s 32) ^ word(x ^ %s);\n", right ? ">>" : "<<",
+                 right ? "crc as u32" : "(crc >> 32) as u32");
+        } else {
+            emit("crc = word(x ^ %s);\n", t == 32 ? "crc" :
+                 right ? "crc as u32" : str("((crc as u32) << %u)", 32 - t));
+        }
+        emit("}\n");
+    }
+    emit("for &byte in %s {\n"
+         "crc = next(crc, byte);\n"
+         "}\n"
+         "crc\n"
+         "}\n\n", wide || g->algo == ALGO_WORD ? "words.remainder()" : "data");
+}
+
+static void emit_rust(const struct gen *g)
+{
+    const struct model *m = &g->m;
+    const char *result = m->refin != m->refout ? "crc.reverse_bits()" : "crc";
+
+    emit_header_comment(g);
+    if (table_size(g)) {
+        unsigned int parts = table_layout(g).parts;
+        emit_table_parts(g, 0, parts > 8 ? 8 : parts);
+        emit("\n");
+    }
+    emit("/// Start a new calculation.\n"
+         "#[inline]\n"
+         "pub const fn init() -> ${type} {\n"
+         "%s\n"
+         "}\n\n", rconst(g, init_register(g)));
+    emit_rust_next(g);
+    emit_rust_update(g);
+    if (g->shift && !m->refout) {
+        result = str(m->xorout ? "(%s >> %u)" : "%s >> %u", result, g->shift);
+    }
+    if (m->xorout) {
+        result = str("%s ^ %s", result, rconst(g, m->xorout));
+    }
+    emit("/// Convert the running state to a CRC.\n"
+         "#[inline]\n"
+         "pub const fn finalize(crc: ${type}) -> ${type} {\n"
+         "%s\n"
+         "}\n\n"
+         "/// Calculate the CRC of a complete slice.\n"
+         "#[inline]\n"
+         "pub fn calc(data: &[u8]) -> ${type} {\n"
+         "finalize(update(init(), data))\n"
+         "}\n", result);
+    if (g->test) {
+        emit("\n#[cfg(test)]\n"
+             "mod tests {\n"
+             "use super::*;\n\n");
+        emit_test_vectors(g);
+        emit("#[test]\n"
+             "fn reference_vectors() {\n"
+             "assert_eq!(calc(b\"123456789\"), %s);\n"
+             "for (offset, row) in EXPECTED.iter().enumerate() {\n"
+             "for (len, &want) in row.iter().enumerate() {\n"
+             "let data = &DATA[offset..offset + len];\n"
+             "assert_eq!(calc(data), want, \"offset {offset}, len {len}\");\n"
+             "assert_eq!(finalize(data.iter().copied().fold(init(), next)), want);\n"
+             "for cut in 0..=len {\n"
+             "let (a, b) = data.split_at(cut);\n"
+             "let state = update(init(), a);\n"
+             "assert_eq!(finalize(update(state, b)), want, \"cut {cut}, len {len}\");\n"
+             "}\n"
+             "}\n"
+             "}\n"
+             "}\n"
+             "}\n", hex(crc_check(m), (m->width + 3) / 4));
+    }
+}
+
+
+/*
  * Command line
  */
 
@@ -1718,9 +2091,9 @@ static void help(void)
     size_t i;
 
     printf("universal_crc version " VERSION "\n"
-           "Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>\n\n");
+           "Copyright (C) 2011-2026 " CONTACT "\n\n");
     printf("Usage: %s [OPTION]... [KEY=VALUE]...\n"
-           "Generate C code that calculates a CRC.\n\n", progname);
+           "Generate C99 or Rust code that calculates a CRC.\n\n", progname);
     printf("CRC parameters, named as in the CRC catalogue\n"
            "(https://reveng.sourceforge.io/crc-catalogue/):\n"
            "  -m, --model=NAME      start from a catalogue model, such as CRC-32 or\n"
@@ -1744,18 +2117,18 @@ static void help(void)
            "  catalogue can be pasted as it is. check and residue are verified, name\n"
            "  is ignored.\n\n");
     printf("Generated code:\n"
+           "      --language=LANG   c (default, also c99) or rust (one no_std module)\n"
            "  -a, --algorithm=ALGO  algorithm, see below (default byte)\n"
            "      --interleave=N    CRCs calculated at once by the interleaved\n"
            "                        algorithm, also used by clmul, 1-8 (default 4)\n"
-           "      --name=NAME       prefix of the functions and table, and the file\n"
-           "                        name (default crc)\n"
-           "      --crc-type=TYPE   C type of the CRC: an unsigned type at least as wide\n"
+           "      --name=NAME       C symbol prefix and output file stem (default crc)\n"
+           "      --crc-type=TYPE   C only: unsigned CRC type at least as wide\n"
            "                        as the default, the smallest uintN_t that fits\n"
-           "      --table-type=TYPE C type of the table entries, with the same rules\n"
+           "      --table-type=TYPE C only: table entry type, with the same rules\n"
            "                        (default: the CRC type)\n"
-           "  -o, --output=DIR      write NAME.h and NAME.c in DIR; without -o, all\n"
-           "                        files are written to standard output\n"
-           "      --test            also generate a test program (NAME_test.c)\n\n");
+           "  -o, --output=DIR      write NAME.h and NAME.c or NAME.rs in DIR\n"
+           "                        (default: one file on standard output)\n"
+           "      --test            add NAME_test.c or inline Rust unit tests\n\n");
     printf("Other:\n"
            "      --list-models     list the catalogue models\n"
            "      --self-check      check the built-in models\n"
@@ -1766,6 +2139,7 @@ static void help(void)
         printf("  %-12s %s\n", algorithms[i].name, algorithms[i].description);
     }
     printf("\n"
+           "  Rust clmul uses compile-time CPU features (x86-64 pclmulqdq or ARM64 aes).\n"
            "  clmul is the fastest on x86-64 and 64-bit ARM, and interleaved on other\n"
            "  out-of-order 64-bit CPUs. On 32-bit and in-order CPUs, word or byte\n"
            "  suits better: they cannot run many lookups at once, and the 64-bit\n"
@@ -1777,13 +2151,13 @@ static void help(void)
            "  %s width=16 poly=0x8005 init=0xffff refin=true refout=true \\\n"
            "      xorout=0x0000 check=0x4b37\n\n",
            progname, progname, progname);
-    printf("Report bugs to Danjel McGougan <danjel@mcgougan.se>.\n");
+    printf("Report bugs to " CONTACT ".\n");
 }
 
 static void version(void)
 {
     printf("universal_crc " VERSION "\n"
-           "Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>\n"
+           "Copyright (C) 2011-2026 " CONTACT "\n"
            "This program is free software; you can redistribute it and/or modify\n"
            "it under the terms of the GNU General Public License as published by\n"
            "the Free Software Foundation, version 3 of the License.\n"
@@ -1842,7 +2216,7 @@ static int self_check(void)
 enum opt_id {
     OPT_MODEL, OPT_WIDTH, OPT_POLY, OPT_INIT, OPT_REFIN, OPT_REFOUT, OPT_XOROUT,
     OPT_AUGMENTED_INIT, OPT_CHECK, OPT_RESIDUE, OPT_MODEL_NAME,
-    OPT_ALGORITHM, OPT_INTERLEAVE, OPT_NAME, OPT_CRC_TYPE, OPT_TABLE_TYPE, OPT_OUTPUT, OPT_TEST,
+    OPT_LANGUAGE, OPT_ALGORITHM, OPT_INTERLEAVE, OPT_NAME, OPT_CRC_TYPE, OPT_TABLE_TYPE, OPT_OUTPUT, OPT_TEST,
     OPT_LIST_MODELS, OPT_SELF_CHECK, OPT_HELP, OPT_VERSION
 };
 
@@ -1862,6 +2236,7 @@ static const struct option_def {
     { "refout", 0, ARG_OPTIONAL, OPT_REFOUT },
     { "xorout", 'x', ARG_REQUIRED, OPT_XOROUT },
     { "augmented-init", 0, ARG_REQUIRED, OPT_AUGMENTED_INIT },
+    { "language", 0, ARG_REQUIRED, OPT_LANGUAGE },
     { "algorithm", 'a', ARG_REQUIRED, OPT_ALGORITHM },
     { "interleave", 0, ARG_REQUIRED, OPT_INTERLEAVE },
     { "name", 0, ARG_REQUIRED, OPT_NAME },
@@ -1901,7 +2276,7 @@ struct options {
     enum algo algo;
     unsigned int interleave;
     const char *name, *crc_type, *table_type, *output;
-    bool test, list_models, self_check;
+    bool rust, test, list_models, self_check;
 };
 
 static reg_t parse_hex(const char *option, const char *value)
@@ -2102,6 +2477,12 @@ static void set_option(struct options *o, enum opt_id id, const char *option, co
         o->augmented_init = parse_hex(option, value);
         o->have_augmented_init = true;
         break;
+    case OPT_LANGUAGE:
+        if (strcmp(value, "rust") && strcmp(value, "c") && strcmp(value, "c99")) {
+            usage_error("--language must be c, c99 or rust");
+        }
+        o->rust = !strcmp(value, "rust");
+        break;
     case OPT_ALGORITHM:
         for (i = 0; i < ALGORITHM_COUNT; i++) {
             if (!strcmp(value, algorithms[i].name)) {
@@ -2116,8 +2497,8 @@ static void set_option(struct options *o, enum opt_id id, const char *option, co
         break;
     case OPT_NAME:
         if (!valid_identifier(value) || strlen(value) > 40) {
-            usage_error("--name must be a C identifier that starts with a letter, of at most "
-                        "40 characters: '%s'", value);
+            usage_error("--name must start with a letter and contain at most 40 characters "
+                        "(letters, digits or underscores): '%s'", value);
         }
         o->name = value;
         break;
@@ -2304,10 +2685,11 @@ static const char *make_command(const struct gen *g, const struct options *o)
 {
     const struct model *m = &g->m;
     unsigned int digits = (m->width + 3) / 4;
-    const char *words[13];
+    const char *words[14];
     const char *command = "universal_crc";
     size_t count = 0, i, line = strlen(command);
 
+    if (g->rust) words[count++] = "--language=rust";
     words[count++] = str("--width=%u", m->width);
     words[count++] = str("--poly=%s", hex(m->poly, digits));
     words[count++] = str("--init=%s", hex(m->init, digits));
@@ -2402,7 +2784,11 @@ int main(int argc, char *argv[])
     g.tbits = g.m.width <= 8 ? 8 : g.m.width <= 16 ? 16 : g.m.width <= 32 ? 32 : 64;
     g.shift = g.tbits - g.m.width;
     g.tmask = width_mask(g.tbits);
-    g.crc_type = o.crc_type;
+    g.rust = o.rust;
+    if (o.rust && (o.crc_type || o.table_type)) {
+        usage_error("--crc-type and --table-type are only for C");
+    }
+    g.crc_type = o.rust ? str("u%u", g.tbits) : o.crc_type;
     g.custom_type = o.crc_type != NULL;
     g.custom_table = o.table_type != NULL;
     if (!g.crc_type) {
@@ -2417,7 +2803,11 @@ int main(int argc, char *argv[])
     g.stdout_mode = o.output == NULL;
     g.command = make_command(&g, &o);
 
-    if (g.stdout_mode) {
+    if (g.rust) {
+        out = g.stdout_mode ? stdout : open_output(o.output, g.name, ".rs");
+        emit_rust(&g);
+        close_output(out);
+    } else if (g.stdout_mode) {
         out = stdout;
         emit_header(&g);
         emit("\n");

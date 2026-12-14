@@ -1,7 +1,7 @@
 // The generator on the web page: runs universal_crc, compiled to WebAssembly,
 // in the browser whenever the form changes, and shows the files it writes.
 
-import { runTool, outputDir } from './wasi.js';
+import { runTool, outputDir } from './wasi.js?v=@ASSETS@';
 
 const $ = (id) => document.getElementById(id);
 
@@ -75,7 +75,7 @@ function hex(value, width) {
 function toolArguments() {
     const p = formParameters();
     const model = matchingModel(p);
-    const args = [];
+    const args = isRust() ? ['--language=rust'] : [];
 
     if (model) {
         args.push(`--model=${model.name}`);
@@ -98,17 +98,24 @@ function toolArguments() {
     if (usesInterleave() && $('interleave').value !== '4') {
         args.push(`--interleave=${$('interleave').value}`);
     }
-    for (const [id, option] of [['name', 'name'], ['crc-type', 'crc-type'],
-                                ['table-type', 'table-type']]) {
+    for (const id of outputFields()) {
         const value = $(id).value.trim();
         if (value && !(id === 'name' && value === 'crc')) {
-            args.push(`--${option}=${value}`);
+            args.push(`--${id}=${value}`);
         }
     }
     if ($('test').checked) {
         args.push('--test');
     }
     return args;
+}
+
+function isRust() {
+    return $('language').value === 'rust';
+}
+
+function outputFields() {
+    return isRust() ? ['name'] : ['name', 'crc-type', 'table-type'];
 }
 
 // The algorithms that take --interleave
@@ -121,15 +128,20 @@ function shellWord(arg) {
 }
 
 function showStatus(text, error) {
+    $('check-details').hidden = Boolean(error);
     $('status').textContent = text;
     $('status').classList.toggle('error', Boolean(error));
 }
 
 function showFile(name) {
     shown = name;
+    $('download-file').textContent = `Download ${name}`;
     $('code').textContent = files.get(name) ?? '';
     for (const tab of $('tabs').children) {
-        tab.setAttribute('aria-selected', String(tab.textContent === name));
+        const selected = tab.textContent === name;
+        tab.tabIndex = selected ? 0 : -1;
+        tab.setAttribute('aria-selected', String(selected));
+        if (selected) $('source').setAttribute('aria-labelledby', tab.id);
     }
 }
 
@@ -165,7 +177,6 @@ async function generate() {
         return;
     }
     $('command').textContent = ['universal_crc', ...args].map(shellWord).join(' ');
-    saveState();
 
     if (result.status !== 0) {
         const message = result.stderr.split('\n')
@@ -179,9 +190,11 @@ async function generate() {
     showOutputCurrent(true);
 
     files = new Map([...result.files].sort(([a], [b]) => fileOrder(a, b)));
-    $('tabs').replaceChildren(...[...files.keys()].map((name) => {
+    $('tabs').replaceChildren(...[...files.keys()].map((name, i) => {
         const tab = document.createElement('button');
+        tab.id = 'file-' + i;
         tab.type = 'button';
+        tab.setAttribute('aria-controls', 'source');
         tab.setAttribute('role', 'tab');
         tab.textContent = name;
         tab.addEventListener('click', () => showFile(name));
@@ -193,15 +206,15 @@ async function generate() {
     const model = matchingModel(p);
     const header = files.get([...files.keys()][0]);
     const check = header.match(/^ \*   check +(0x[0-9a-f]+)/m)?.[1];
-    let text = `Check value ${check}, the CRC of the ASCII string "123456789".`;
-    if (model) {
-        text += ` This is ${model.name} from the CRC catalogue` +
-            (model.aliases.length ? `, also known as ${model.aliases.join(', ')}.` : '.');
-    }
-    showStatus(text, false);
+    $('aliases').textContent = model?.aliases.length ?
+        `${model.name} is also known as ${model.aliases.join(', ')}.` : '';
+    showStatus(`Check value ${check}`, false);
 }
 
 function schedule() {
+    // Discard pending results and disable downloads during the debounce delay.
+    ++generation;
+    showOutputCurrent(false);
     clearTimeout(timer);
     timer = setTimeout(generate, 150);
 }
@@ -217,12 +230,18 @@ function showModel(model) {
 
 function showAlgorithm(algorithms) {
     const algorithm = algorithms.find((a) => a.name === $('algorithm').value);
-    $('algorithm-description').textContent = algorithm ? `${algorithm.name}: ${algorithm.description}.` : '';
+    $('algorithm-description').textContent = algorithm ? algorithm.description + '.' : '';
+    if (isRust() && algorithm?.name === 'clmul') {
+        $('algorithm-description').textContent +=
+            ' For Rust acceleration, enable pclmulqdq on x86-64 or aes on ARM64.';
+    }
+    $('name-label').textContent = isRust() ? 'Module name' : 'Function and file prefix';
+    $('crc-type-field').hidden = $('table-type-field').hidden = isRust();
     $('interleave-field').hidden = !usesInterleave();
 }
 
 // The form is kept in the address, so a configuration can be shared as a link
-function saveState() {
+function formState() {
     const state = new URLSearchParams();
     const p = formParameters();
     const model = matchingModel(p);
@@ -240,18 +259,55 @@ function saveState() {
     if (usesInterleave() && $('interleave').value !== '4') {
         state.set('interleave', $('interleave').value);
     }
-    if ($('name').value.trim() && $('name').value.trim() !== 'crc') {
-        state.set('name', $('name').value.trim());
+    if (isRust()) {
+        state.set('language', 'rust');
     }
-    for (const id of ['crc-type', 'table-type']) {
-        if ($(id).value.trim()) {
-            state.set(id, $(id).value.trim());
+    for (const id of outputFields()) {
+        const value = $(id).value.trim();
+        if (value && !(id === 'name' && value === 'crc')) {
+            state.set(id, value);
         }
     }
     if ($('test').checked) {
         state.set('test', 'true');
     }
-    history.replaceState(null, '', '#' + state.toString());
+    return state;
+}
+
+// Plain fragment links also work when JavaScript is unavailable. Enhanced links
+// carry the form parameters so reloading a documentation tab keeps the CRC.
+const links = [...document.querySelectorAll('nav a')];
+const sections = links.map((link) => $(link.hash.slice(1)));
+
+function currentSection() {
+    const hash = location.hash.slice(1);
+    const id = new URLSearchParams(hash).get('section') || hash;
+    return sections.find((section) => section.id === id) || $('generate');
+}
+
+function showSection() {
+    const current = currentSection();
+    sections.forEach((section, i) => {
+        section.hidden = section !== current;
+        if (section.hidden) {
+            links[i].removeAttribute('aria-current');
+        } else {
+            links[i].setAttribute('aria-current', 'page');
+        }
+    });
+    if (location.hash === '#license') $('license').open = true;
+}
+
+function saveState() {
+    const state = formState();
+    const current = currentSection();
+    sections.forEach((section, i) => {
+        const suffix = section === $('generate') ? '' : '&section=' + section.id;
+        links[i].hash = state + suffix;
+        if (section === current && !['#license', '#contact'].includes(location.hash)) {
+            history.replaceState(null, '', links[i].hash);
+        }
+    });
 }
 
 function loadState(algorithms) {
@@ -272,6 +328,7 @@ function loadState(algorithms) {
             $(id).checked = state.get(id) === 'true';
         }
     }
+    $('language').value = state.get('language') === 'rust' ? 'rust' : 'c';
     if (algorithms.some((a) => a.name === state.get('algorithm'))) {
         $('algorithm').value = state.get('algorithm');
     }
@@ -365,7 +422,7 @@ async function copyShown() {
 
 async function start() {
     try {
-        const response = await fetch('universal_crc.wasm');
+        const response = await fetch('universal_crc.wasm?v=@ASSETS@');
         tool = await WebAssembly.compile(await response.arrayBuffer());
     } catch (e) {
         showStatus(`The generator could not be loaded: ${e.message}`, true);
@@ -388,27 +445,56 @@ async function start() {
         option.textContent = algorithm.name;
         $('algorithm').append(option);
     }
-    $('algorithm').value = 'clmul';
-
-    loadState(algorithms);
-    $('model').value = matchingModel(formParameters())?.name ?? '';
-    showAlgorithm(algorithms);
-
-    $('model').addEventListener('change', () => {
-        const model = models.find((m) => m.name === $('model').value);
-        if (model) {
-            showModel(model);
+    function restoreForm() {
+        $('generator').reset();
+        $('algorithm').value = 'clmul';
+        loadState(algorithms);
+        $('model').value = matchingModel(formParameters())?.name ?? '';
+        showAlgorithm(algorithms);
+        saveState();
+    }
+    restoreForm();
+    window.addEventListener('hashchange', () => {
+        const state = new URLSearchParams(location.hash.slice(1));
+        state.delete('section');
+        if (state.has('model') || state.has('width')) {
+            if (state.toString() === formState().toString()) return;
+            restoreForm();
+            schedule();
         }
-        schedule();
     });
-    $('generator').addEventListener('input', (event) => {
-        if (event.target.id !== 'model') {
+
+    function updateForm(event) {
+        if (event.target.id === 'model') {
+            const model = models.find((m) => m.name === $('model').value);
+            if (model) {
+                showModel(model);
+            }
+        } else {
             $('model').value = matchingModel(formParameters())?.name ?? '';
         }
         showAlgorithm(algorithms);
+        saveState();
         schedule();
-    });
+    }
+    for (const field of $('generator').elements) {
+        field.addEventListener(field instanceof HTMLSelectElement ? 'change' : 'input', updateForm);
+    }
     $('generator').addEventListener('submit', (event) => event.preventDefault());
+    $('tabs').addEventListener('keydown', (event) => {
+        const tabs = [...$('tabs').children];
+        const index = tabs.indexOf(event.target);
+        const next = {
+            ArrowLeft: (index + tabs.length - 1) % tabs.length,
+            ArrowRight: (index + 1) % tabs.length,
+            Home: 0,
+            End: tabs.length - 1,
+        }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        tabs[next].focus();
+        tabs[next].click();
+    });
     $('copy').addEventListener('click', copyShown);
     $('download-file').addEventListener('click', () => {
         download(shown, new Blob([files.get(shown) ?? ''], { type: 'text/plain' }));
@@ -420,4 +506,6 @@ async function start() {
     generate();
 }
 
+showSection();
+window.addEventListener('hashchange', showSection);
 start();

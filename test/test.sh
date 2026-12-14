@@ -117,6 +117,11 @@ while read -r model; do
 done < <("$work/universal_crc" --list-models | sed 's/.*name="\([^"]*\)".*/\1/')
 
 # C types wider than needed
+if echo '__uint128_t x;' | $CC -std=c99 -Wpedantic -Werror -x c -fsyntax-only - 2>/dev/null; then
+    for algo in "${algorithms[@]}"; do
+        cases+=("--model=CRC-64/ECMA-182 --algorithm=$algo --crc-type=__uint128_t")
+    done
+fi
 for width in 5 16 24 32; do
     for refin in false true; do
         for algo in "${algorithms[@]}"; do
@@ -155,9 +160,8 @@ cases+=("--width=16 --poly=0x1021 --augmented-init=0xffff check=0xe5cc --algorit
 echo "Running ${#cases[@]} generated test programs with $CC, $JOBS at a time"
 # One case per line; the unquoted echo joins each case's lines
 # shellcheck disable=SC2086
-failures=$(for c in "${cases[@]}"; do echo $c; done | nl -ba |
-    xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' run_case | tee /dev/stderr |
-    grep -c FAIL || true)
+for c in "${cases[@]}"; do echo $c; done | nl -ba |
+    xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' run_case
 
 # 64-bit ARM, under QEMU: every model with clmul, with PMULL chosen when
 # compiling, without PMULL, and with Clang 19 or later, checked when running
@@ -167,8 +171,9 @@ if command -v aarch64-linux-gnu-gcc >/dev/null && command -v qemu-aarch64 >/dev/
         arm_cases+=("--model=$model --algorithm=clmul")
     done < <("$work/universal_crc" --list-models | sed 's/.*name="\([^"]*\)".*/\1/')
     arm_builds=("aarch64-linux-gnu-gcc|-march=armv8-a+crypto" "aarch64-linux-gnu-gcc|-march=armv8-a")
-    clang_major=$(clang -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define __clang_major__ //p')
-    if (( ${clang_major:-0} >= 19 )); then
+    if command -v clang >/dev/null &&
+        clang_major=$(clang -dM -E -x c /dev/null | sed -n 's/^#define __clang_major__ //p') &&
+        (( ${clang_major:-0} >= 19 )); then
         arm_builds+=("clang --target=aarch64-linux-gnu|-march=armv8-a")
     else
         echo "Skipping the ARM test of the CPU check: it needs Clang 19 or later"
@@ -177,16 +182,15 @@ if command -v aarch64-linux-gnu-gcc >/dev/null && command -v qemu-aarch64 >/dev/
         echo "Running ${#arm_cases[@]} test programs for ARM (${build/|/ }) under QEMU"
         export ARM=1 ARM_CC=${build%%|*}
         export ARM_FLAGS="-std=c99 -O1 -static ${build#*|} $warnings"
-        arm_failures=$(printf '%s\n' "${arm_cases[@]}" | nl -ba |
-            xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' run_case | tee /dev/stderr |
-            grep -c FAIL || true)
-        failures=$((failures + arm_failures))
+        printf '%s\n' "${arm_cases[@]}" | nl -ba |
+            xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' run_case
         unset ARM ARM_CC ARM_FLAGS
     done
 else
     echo "Skipping the ARM tests: aarch64-linux-gnu-gcc or qemu-aarch64 is missing"
 fi
 
+failures=0
 echo "Checking the single-file output and C++"
 "$work/universal_crc" --model=CRC-32C --algorithm=word --name=crc32c --test > "$work/single.c"
 # shellcheck disable=SC2086
