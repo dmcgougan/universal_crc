@@ -5,13 +5,14 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 rustc=${RUSTC:-rustc}
+generator=./universal_crc
 flags=(--edition=2021 -Dwarnings)
-algorithms=(bitwise nibble nibble2 byte word interleaved clmul)
+algorithms=(bitwise nibble nibble2 byte word interleaved clmul xor-fold)
 count=0
 
 add_case() {
     local name=crc$count
-    ./universal_crc --language=rust --test --name="$name" -o "$work" "$@"
+    "$generator" --language=rust --test --name="$name" -o "$work" "$@"
     echo "pub mod $name;" >> "$work/lib.rs"
     count=$((count + 1))
 }
@@ -34,6 +35,16 @@ for n in {1..8}; do
     add_case -a interleaved --interleave="$n" -m CRC-32
 done
 add_case -a clmul --interleave=8 -m CRC-32C
+add_case -a xor-fold --interleave=1 -m CRC-16/ARC
+add_case -a xor-fold --interleave=8 -m CRC-32
+add_case -a clmul width=8 poly=9a init=a5 refin=false refout=true xorout=0
+add_case -a clmul width=9 poly=12d init=1aa refin=false refout=false xorout=0
+add_case -a clmul width=1 poly=1 init=1 refin=true refout=true xorout=0
+add_case -a clmul width=64 poly=42f0e1eba9ea3692 init=1 refin=true refout=true xorout=0
+
+# Exercise the split_at loop for groups whose size is not a power of two.
+${CC:-cc} -std=c99 -DCLMUL_BLOCKS=5 universal_crc.c -o "$work/five"
+generator="$work/five" add_case -a clmul -m CRC-32
 
 # Compare one-shot C with one-shot and streaming Rust on an unaligned slice.
 cat > "$work/compare.c" <<'EOF'
@@ -61,7 +72,7 @@ fn compare_with_c() {
         .collect();
     let data = &data[1..];
 EOF
-models=(CRC-3/GSM CRC-8/ROHC CRC-12/UMTS CRC-16/MODBUS CRC-24/OPENPGP CRC-32 CRC-64/XZ)
+models=(CRC-3/GSM CRC-8/ROHC CRC-12/UMTS CRC-16/MODBUS CRC-24/OPENPGP CRC-32 CRC-64/XZ CRC-32)
 for i in "${!algorithms[@]}"; do
     args=(-m "${models[i]}" -a "${algorithms[i]}")
     ./universal_crc "${args[@]}" -o "$work"
@@ -76,6 +87,49 @@ for i in "${!algorithms[@]}"; do
 EOF
     add_case "${args[@]}"
 done
+cat >> "$work/compare.rs" <<'EOF'
+}
+
+#[test]
+fn xor_fold_boundaries() {
+    let data: std::vec::Vec<_> = (0..3 * 1024 * 1024usize)
+        .map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8)
+        .collect();
+    macro_rules! check {
+        ($module:ident, $($edge:expr),+) => {{
+            use $module::*;
+            let seed = update(init(), &data[..37]);
+            let input = &data[1..];
+            let mut want = seed;
+            let mut prev = 0usize;
+            let mut points = [65536usize, $($edge),+];
+            points.sort_unstable();
+            for edge in points {
+                if edge == 0 { continue; }
+                for len in prev.max(edge - 1)..=edge + 17 {
+                    want = input[prev..len].iter().copied().fold(want, next);
+                    prev = len;
+                    let bytes = &input[..len];
+                    let (a, b) = bytes.split_at(len / 3);
+                    assert_eq!(update(seed, bytes), want, "length {len}");
+                    assert_eq!(update(update(seed, a), b), want, "split length {len}");
+                }
+            }
+        }};
+    }
+EOF
+while read -r points args; do
+    [[ $points == '#'* ]] && continue
+    name=crc$count
+    # shellcheck disable=SC2086
+    add_case -a xor-fold $args
+    if [[ $points != 0 ]]; then
+        grep -Fq "if data.len() >= ${points%%,*} {" "$work/$name.rs"
+    else
+        grep -Fq 'No XOR schedule selected' "$work/$name.rs"
+    fi
+    echo "    check!($name, $points);" >> "$work/compare.rs"
+done < test/fold.txt
 echo '}' >> "$work/compare.rs"
 cat "$work/compare.rs" >> "$work/lib.rs"
 
@@ -110,7 +164,13 @@ native=$("$rustc" --print cfg -C target-cpu=native)
 if grep -Fqx 'target_arch="x86_64"' <<< "$native"; then
     optimised -C target-feature=-pclmulqdq
     if grep -Fqx 'target_feature="pclmulqdq"' <<< "$native"; then
-        optimised -C target-feature=+pclmulqdq
+        optimised -C target-feature=+pclmulqdq,-ssse3
+        if grep -Fqx 'target_feature="ssse3"' <<< "$native"; then
+            optimised -C target-feature=+pclmulqdq,+ssse3
+            if grep -Fqx 'target_feature="avx2"' <<< "$native"; then
+                optimised -C target-feature=+pclmulqdq,+ssse3,-avx2
+            fi
+        fi
     fi
 else
     optimised

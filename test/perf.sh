@@ -1,10 +1,10 @@
 #!/bin/bash
 #
 # Measures the speed of the generated code for each algorithm, for reflected
-# and non-reflected CRCs of 8 to 64 bits, and prints two tables: throughput on
+# and non-reflected CRCs of 8 to 64 bits, and prints throughput on
 # 64 KiB buffers in GB/s (higher is better), and the time of one call on
-# 64-byte buffers in ns (lower is better). zlib's crc32() is included for
-# comparison when zlib is installed.
+# 64-byte buffers in ns (lower is better). For CRC-32/ISO-HDLC, also time
+# updates through 16 KiB and compare with zlib and native zlib-ng when installed.
 #
 # Usage: test/perf.sh [CFLAGS...]    (default -O2)
 # Example: test/perf.sh -O3 -march=native
@@ -23,7 +23,7 @@ fi
 models=(CRC-8/SMBUS CRC-16/XMODEM CRC-16/ARC CRC-32/BZIP2 CRC-32/ISO-HDLC CRC-64/ECMA-182
         CRC-64/XZ)
 labels=("8" "16" "16 r" "32" "32 r" "64" "64 r")
-algorithms=(bitwise nibble nibble2 byte word interleaved clmul)
+algorithms=(bitwise nibble nibble2 byte word interleaved clmul xor-fold)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -42,51 +42,81 @@ echo "Flags:    ${cflags[*]}"
 echo "Columns:  CRC width, r = reflected (${models[*]})"
 echo
 
-declare -A speed latency
-# shellcheck disable=SC2034  # read through the nameref in table()
+declare -A speed latency short
+sizes=(4 7 8 15 16 31 32 63 65 1500 4096 16384)
+references=()
+
+# shellcheck disable=SC2034  # speed and latency are read through a nameref in table()
+measure() {
+    local algo=$1 i=$2 s l times
+    local extra=()
+    if [[ ${models[i]} == CRC-32/ISO-HDLC && $algo =~ ^(clmul|xor-fold|interleaved|zlib|zlib-ng)$ ]]; then
+        extra=("${sizes[@]}")
+    fi
+    read -r s l times < <("${pin[@]}" "$work/perf" "${extra[@]}")
+    speed[$algo,$i]=$s
+    latency[$algo,$i]=$l
+    if [[ $times ]]; then
+        short[$algo]=$times
+    fi
+}
+
 for i in "${!models[@]}"; do
     for algo in "${algorithms[@]}"; do
         "$work/universal_crc" --model="${models[i]}" --algorithm="$algo" -o "$work"
         $CC -std=c99 "${cflags[@]}" -I "$work" -o "$work/perf" test/perf.c "$work/crc.c"
-        read -r s l < <("${pin[@]}" "$work/perf")
-        speed[$algo,$i]=$s
-        latency[$algo,$i]=$l
+        measure "$algo" "$i"
         printf '.' >&2
     done
 done
 printf '\n\n' >&2
 
-# zlib's crc32() is CRC-32/ISO-HDLC; its column
-zlib=
-zlib_column=0
-for i in "${!models[@]}"; do
-    if [[ ${models[i]} == CRC-32/ISO-HDLC ]]; then
-        zlib_column=$i
+reference() {
+    local name=$1 macro=$2 i
+    shift 2
+    if $CC -std=c99 "${cflags[@]}" "-D$macro" -o "$work/perf" test/perf.c "$@" 2>/dev/null; then
+        references+=("$name")
+        for i in "${!models[@]}"; do
+            if [[ ${models[i]} == CRC-32/ISO-HDLC ]]; then
+                measure "$name" "$i"
+            fi
+        done
     fi
-done
-if $CC -std=c99 "${cflags[@]}" -DPERF_ZLIB -o "$work/perf_zlib" test/perf.c -lz 2>/dev/null; then
-    read -r zs zl < <("${pin[@]}" "$work/perf_zlib")
-    zlib=1
+}
+
+reference zlib PERF_ZLIB -lz
+ng=(-lz-ng)
+if flags=$(pkg-config --cflags --libs zlib-ng 2>/dev/null); then
+    read -ra ng <<< "$flags"
 fi
+reference zlib-ng PERF_ZLIB_NG "${ng[@]}"
 
 table() {
-    local title=$1 zvalue=$3
+    local title=$1
     local -n values=$2
     printf '%s\n%-12s' "$title" ""
     printf '%7s' "${labels[@]}"
     printf '\n'
-    for algo in "${algorithms[@]}"; do
+    for algo in "${algorithms[@]}" "${references[@]}"; do
         printf '%-12s' "$algo"
         for i in "${!models[@]}"; do
-            printf '%7s' "${values[$algo,$i]}"
+            printf '%7s' "${values[$algo,$i]:-}"
         done
         printf '\n'
     done
-    if [[ $zlib ]]; then
-        printf '%-12s%*s%7s\n' "zlib" $(( 7 * zlib_column )) "" "$zvalue"
-    fi
     printf '\n'
 }
 
-table "GB/s, 64 KiB buffers (higher is better)" speed "${zs:-}"
-table "ns per call, 64-byte buffers (lower is better)" latency "${zl:-}"
+table "GB/s, 64 KiB buffers (higher is better)" speed
+table "ns per call, 64-byte buffers (lower is better)" latency
+
+echo "CRC-32/ISO-HDLC, ns per call by buffer size in bytes (lower is better)"
+printf '%-12s' ""
+printf '%7s' "${sizes[@]}"
+printf '\n'
+for algo in interleaved clmul xor-fold "${references[@]}"; do
+    read -ra times <<< "${short[$algo]}"
+    printf '%-12s' "$algo"
+    printf '%7s' "${times[@]}"
+    printf '\n'
+done

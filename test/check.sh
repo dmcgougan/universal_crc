@@ -23,6 +23,8 @@ check byte CRC-8/SMBUS
 check word CRC-16/MODBUS
 check interleaved CRC-64/ECMA-182
 check clmul CRC-32
+check xor-fold CRC-16/XMODEM
+check xor-fold CRC-32/ISCSI
 
 # Each standalone file carries the generator credit and permission notice.
 ./universal_crc --language=rust --model=CRC-32 --test -o "$work"

@@ -73,7 +73,7 @@ Choose an algorithm from the list below. The default is byte.
 .TP
 .BI "\-\-interleave=" n
 Calculate 1 to 8 CRCs in parallel in the interleaved algorithm
-and the table fallback for clmul. The default is 4.
+and the table fallback for clmul and xor\-fold. The default is 4.
 .TP
 .BI "\-\-name=" name
 Set the file name stem. In C this also sets the function and table prefix.
@@ -98,6 +98,8 @@ Include tests comparing the generated code with reference results.
 Rust tests are inline. For C with
 .BR \-o ,
 write it to NAME_test.c.
+C tests omit the long XOR-fold check if its buffer exceeds
+.BR PTRDIFF_MAX .
 .SH ALGORITHMS
 .TP
 .B bitwise
@@ -117,8 +119,17 @@ Uses 4096 entries, or 2048 with
 .TP
 .B clmul
 Use carry-less multiplication on supported x86-64 and ARM64 targets.
-Fall back to interleaved code for short buffers and when acceleration
-is unavailable. To force the fallback, compile the generated C with
+Updates shorter than 4 bytes use only the first 256 table entries.
+From 4 bytes, hardware acceleration uses Barrett reduction without CRC table
+lookups, folding longer inputs first. Without acceleration, updates
+use the byte table below 8 bytes and the interleaved algorithm otherwise.
+The C table has 4096 entries, or 2048 with
+.BR \-\-interleave=1 .
+A 4096-entry CRC-64 table takes 32 KiB. For smaller object limits use
+.B \-\-interleave=1
+or a smaller table algorithm.
+On ARM64 the accelerated C code requires little-endian mode and NEON.
+To force the fallback, compile the generated C with
 .BR \-DCRC_NO_CLMUL .
 If you set
 .BR \-\-name ,
@@ -132,8 +143,30 @@ Rust selects acceleration at compile time. Enable
 on x86-64 or
 .B \-C target\-feature=+aes
 on ARM64 only for CPUs that support it.
-Accelerated Rust uses 2048 table entries at interleave levels 1 and 4 to 8,
-and 4096 at levels 2 and 3.
+On x86-64, use
+.B \-C target\-feature=+pclmulqdq,+ssse3
+when available to speed up partial blocks and, for non-reflected CRCs
+wider than 8 bits, byte reversal.
+Accelerated Rust builds include only the first 256 entries.
+.TP
+.B xor\-fold
+Use XOR folding for long updates on x86-64 with AVX2, SSSE3 and PCLMULQDQ.
+The generator selects a fold from the width and polynomial, including for
+custom CRCs. For dense polynomials it can search for offsets that let
+it process separate parts of the input with XOR and CLMUL in parallel.
+When matching four groups of offsets, it favours fewer XORs, then a shorter
+span. The bounded search runs only during generation.
+For reflected CRC-32 with polynomial 0x04c11db7, the final partial stride
+shares the XOR result's CLMUL reduction.
+The generated header gives the minimum size per update.
+Shorter updates, unsupported CPUs and polynomials without a suitable fold use
+.B clmul
+and its fallbacks. XOR folding costs extra code and stack space.
+.IP
+C checks for hardware support at run time with GCC or Clang.
+For Rust, enable
+.B \-C target\-feature=+pclmulqdq,+ssse3,+avx2
+only if every target CPU supports these features.
 .SH OTHER OPTIONS
 .TP
 .B \-\-list\-models

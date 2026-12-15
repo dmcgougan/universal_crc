@@ -11,6 +11,10 @@
 ## Code and documentation
 
 - Keep the generator a single C99 source file with no external dependencies.
+- Match the generated C block comments. For multiline comments, put `/*`
+  and ` */` on separate lines and prefix each line between them with ` *`.
+- In `emit()` calls, indent the opening quotes four spaces per generated
+  block level. Leave output indentation to `write_line()`.
 - Keep generated C deterministic and portable across byte orders and targets
   with 16-bit `int`. Provide a portable fallback for CPU-specific code.
 - Keep generated Rust compatible with `no_std`. Share model calculations,
@@ -37,7 +41,8 @@
 
 ## Git workflow
 
-- Work on `development`. The maintainer squash merges to `main`, tags and pushes.
+- Work on a development branch. Stage changes for review and commit only
+  when the maintainer explicitly asks. The maintainer handles releases.
 - Limit the subject to 100 characters.
 - Separate the subject from the body with a blank line.
 - Wrap the body at 80 columns, excluding indentation added by `git log`.

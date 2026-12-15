@@ -34,8 +34,23 @@ version=$("$out/universal_crc" --version | sed -n '1s/^universal_crc //p')
 rm "$out/universal_crc"
 
 # Keep cached scripts and WASM in sync, even between previews of the same version.
-assets=$(cat web/app.js web/wasi.js "$out/universal_crc.wasm" universal_crc.c | cksum | awk '{print $1}')
-sed "s/@ASSETS@/$assets/g" web/app.js > "$out/app.js"
+# Ship the chart and its measurements in the same versioned module as the form.
+{
+    printf 'const benchmarks = [\n'
+    for file in web/benchmarks/*.json; do
+        if [[ ! -s $file ]]; then
+            echo "Missing or empty benchmark: $file" >&2
+            exit 1
+        fi
+        cat "$file"
+        printf ',\n'
+    done
+    printf '];\n'
+    cat web/chart.js web/performance.js web/usage.js
+} > "$out/module.js"
+assets=$(cat "$out/module.js" web/app.js web/wasi.js "$out/universal_crc.wasm" universal_crc.c | cksum | awk '{print $1}')
+mv "$out/module.js" "$out/app.js"
+sed "s/@ASSETS@/$assets/g" web/app.js >> "$out/app.js"
 
 awk -v version="$version" -v help="$out/help.txt" -v preview="$preview" -v assets="$assets" '
     /^@PREVIEW@$/ {

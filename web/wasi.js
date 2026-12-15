@@ -174,3 +174,20 @@ export async function runTool(module, args) {
 
 // The directory to give the tool with -o
 export const outputDir = OUT_DIR;
+
+// Load the same module in a worker, preserving the asset version in its URL.
+export function createWorker() {
+    return new Worker(import.meta.url, { type: 'module' });
+}
+
+if (typeof DedicatedWorkerGlobalScope !== 'undefined') {
+    // Signal the page to retry locally if the module could not be cloned.
+    self.onmessageerror = () => self.postMessage(null);
+    self.onmessage = async ({ data: { tool, args } }) => {
+        try {
+            self.postMessage(await runTool(tool, args));
+        } catch (e) {
+            self.postMessage({ status: 1, stderr: `The generator failed: ${e.message}` });
+        }
+    };
+}

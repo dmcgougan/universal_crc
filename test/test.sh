@@ -31,9 +31,36 @@ $CC -std=c99 -O2 $warnings -o "$work/universal_crc" universal_crc.c
 echo "Checking the built-in models"
 "$work/universal_crc" --self-check
 
+check_bounds() {
+    local algo=$1 points=$2
+    shift 2
+    echo "Checking $algo buffer boundaries for $*"
+    "$work/universal_crc" -a "$algo" -o "$work" "$@"
+    "$work/universal_crc" -a bitwise --name=slow -o "$work" "$@"
+    if [[ $points != 0 ]]; then
+        grep -Fq "__builtin_expect(len >= ${points%%,*}, 0)" "$work/crc.c"
+    elif [[ $algo == xor-fold ]]; then
+        grep -Fq 'No XOR schedule selected' "$work/crc.h"
+    fi
+    # shellcheck disable=SC2086
+    $CC -std=c99 -O2 $warnings -DPOINTS="$points" -I "$work" -o "$work/bounds" \
+        test/bounds.c "$work/crc.c" "$work/slow.c"
+    "$work/bounds"
+}
+
+if [[ $(uname -s) == Linux ]]; then
+    check_bounds clmul 0 -m CRC-32/ISO-HDLC
+    check_bounds clmul 0 -m CRC-32/BZIP2
+    while read -r points args; do
+        [[ $points == '#'* ]] && continue
+        # shellcheck disable=SC2086
+        check_bounds xor-fold "$points" $args
+    done < test/fold.txt
+fi
+
 # Generates code for one case in its own directory, then compiles and runs the
-# test program; for clmul, also without carry-less multiplication. Set ARM to
-# cross-compile with ARM_CC and ARM_FLAGS and run under QEMU instead.
+# test program. Also test accelerated algorithms with hardware support disabled.
+# Set ARM to cross-compile with ARM_CC and ARM_FLAGS and run under QEMU.
 # Arguments: case number, then universal_crc options.
 run_case() {
     local n=$1
@@ -47,7 +74,7 @@ run_case() {
     local name variant
     name=$(basename "$dir"/*.h .h)
     local variants=("")
-    if [[ " $* " == *" --algorithm=clmul "* ]]; then
+    if [[ " $* " =~ " --algorithm="(clmul|xor-fold)" " ]]; then
         variants+=("-D${name^^}_NO_CLMUL")
     fi
     for variant in "${variants[@]}"; do
@@ -88,7 +115,7 @@ random_hex() {
     printf '0x%x' "$value"
 }
 
-algorithms=(bitwise nibble nibble2 byte word interleaved clmul)
+algorithms=(bitwise nibble nibble2 byte word interleaved clmul xor-fold)
 widths="1 2 3 4 5 7 8 9 12 15 16 17 23 24 31 32 33 40 47 48 56 63 64"
 if [[ $quick ]]; then
     widths="3 8 12 16 24 32 40 64"
@@ -151,6 +178,13 @@ for level in 1 2 3 4 5 6 7 8; do
 done
 cases+=("--model=CRC-32 --algorithm=clmul --interleave=1")
 cases+=("--model=CRC-64/WE --algorithm=clmul --interleave=8")
+cases+=("--model=CRC-16/ARC --algorithm=xor-fold --interleave=1 --name=arc")
+cases+=("--model=CRC-32 --algorithm=xor-fold --interleave=8 --name=ieee")
+cases+=("--model=CRC-64/NVME --algorithm=xor-fold")
+cases+=("--width=64 --poly=8563acd628fa3172 --init=1234 --refin=true --algorithm=xor-fold")
+# Non-reflected folding changes byte order above eight bits.
+cases+=("--width=8 --poly=9a --init=a5 --algorithm=clmul --crc-type=uint64_t")
+cases+=("--width=9 --poly=12d --init=1aa --algorithm=clmul")
 cases+=("--model=CRC-16/KERMIT --algorithm=word --crc-type=uint_fast16_t")
 cases+=("--model=CRC-12/UMTS --algorithm=word --table-type=uint32_t")
 
@@ -166,7 +200,9 @@ for c in "${cases[@]}"; do echo $c; done | nl -ba |
 # 64-bit ARM, under QEMU: every model with clmul, with PMULL chosen when
 # compiling, without PMULL, and with Clang 19 or later, checked when running
 if command -v aarch64-linux-gnu-gcc >/dev/null && command -v qemu-aarch64 >/dev/null; then
-    arm_cases=()
+    arm_cases=("--model=CRC-16/XMODEM --algorithm=xor-fold"
+               "--model=CRC-16/DNP --algorithm=xor-fold"
+               "--model=CRC-32 --algorithm=xor-fold")
     while read -r model; do
         arm_cases+=("--model=$model --algorithm=clmul")
     done < <("$work/universal_crc" --list-models | sed 's/.*name="\([^"]*\)".*/\1/')
@@ -175,6 +211,9 @@ if command -v aarch64-linux-gnu-gcc >/dev/null && command -v qemu-aarch64 >/dev/
         clang_major=$(clang -dM -E -x c /dev/null | sed -n 's/^#define __clang_major__ //p') &&
         (( ${clang_major:-0} >= 19 )); then
         arm_builds+=("clang --target=aarch64-linux-gnu|-march=armv8-a")
+        echo "Checking the ARM table fallback with NEON disabled"
+        "$work/universal_crc" -m CRC-32 -a xor-fold |
+            clang --target=aarch64-linux-gnu -mgeneral-regs-only -std=c99 -x c -fsyntax-only -
     else
         echo "Skipping the ARM test of the CPU check: it needs Clang 19 or later"
     fi
@@ -204,6 +243,12 @@ if ! ${CXX:-c++} -std=c++11 -Wall -Wextra -Werror -fsyntax-only -x c++ \
     -include "$work/crc.h" /dev/null; then
     echo "FAIL: C++"
     failures=$((failures + 1))
+fi
+
+if command -v avr-gcc >/dev/null; then
+    echo "Checking generated tests with a 16-bit object size limit"
+    "$work/universal_crc" -m CRC-64/NVME -a xor-fold --interleave=1 --test |
+        avr-gcc -mmcu=atmega2560 -std=c99 -x c -fsyntax-only -
 fi
 
 echo "Checking that bad arguments are refused"

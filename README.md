@@ -95,9 +95,13 @@ fn main() {
 The register and table use the smallest of `u8`, `u16`, `u32` and `u64` that fits.
 `--test` adds inline tests that also run with `cargo test`.
 
-All seven algorithms are available. Rust `clmul` selects acceleration at compile time.
+All eight algorithms are available. For `clmul` and `xor-fold`, Rust selects
+acceleration at compile time.
 Use `-C target-feature=+pclmulqdq` on x86-64 or `-C target-feature=+aes` on ARM64
 only when the target CPU supports it. Otherwise the module uses `interleaved`.
+On x86-64, use `-C target-feature=+pclmulqdq,+ssse3` when available to speed up
+partial blocks and, for non-reflected CRCs wider than 8 bits, byte reversal.
+For `xor-fold`, use `-C target-feature=+pclmulqdq,+ssse3,+avx2`.
 The public API is safe. Only the hardware-specific folding code uses `unsafe`.
 
 ## Catalogue parameters
@@ -114,20 +118,58 @@ You can paste a catalogue entry directly. The generator verifies `check` and `re
 | Target or constraint | `--algorithm` | Table entries |
 |---|---|---:|
 | x86-64 or ARM64 with carry-less multiplication | `clmul` | 4096 |
+| Long updates on x86-64 with AVX2, SSSE3 and PCLMULQDQ | `xor-fold` | 4096 |
 | Other out-of-order 64-bit CPUs | `interleaved` | 4096 |
 | 32-bit or in-order CPUs | `word` or `byte` (default) | 1024 or 256 |
 | Limited table space | `nibble2` or `nibble` | 32 or 16 |
 | No table | `bitwise` | 0 |
 
-`clmul` falls back to `interleaved` when acceleration is unavailable. Both use half
-as many entries with `--interleave=1`. Accelerated Rust `clmul` also uses 2048 entries
-at levels 4–8. At those levels, any input long enough to interleave (at least
-64 bytes) takes the hardware path.
+With `clmul` and `xor-fold`, each update shorter than 4 bytes uses only the first 256 entries.
+For 4 bytes or more, the hardware path makes no CRC table lookups. Without
+acceleration, updates use the byte table below 8 bytes and `interleaved` otherwise.
+
+For CRC-32 the default C fallback table for `clmul` and `xor-fold` occupies
+16 KiB, of which short calls use at most 1 KiB. Accelerated Rust builds include
+only those 256 entries. With `--interleave=1`, the full fallback table shrinks
+to 2048 entries. For CRC-64 the default 4096-entry table takes 32 KiB.
+On targets with a 32767-byte object limit, use `--interleave=1` or a smaller
+algorithm such as `byte`.
+
+### XOR folding
+
+Try `./universal_crc -m CRC-32 -a xor-fold` for large buffers. The generated
+header reports the minimum size **per update** (4096 bytes for CRC-32/ISO-HDLC).
+Shorter calls, CPUs without the required features and polynomials without a
+suitable fold use `clmul` and its fallbacks. Benchmark with your typical update
+sizes. XOR folding adds code and uses up to 4 KiB of scratch buffers.
+
+The generator treats catalogue and custom parameters alike. It checks
+precomputed folds, short byte periods and sparse multiples that let it
+eliminate 32-byte blocks by XOR. For denser polynomials it searches for byte
+offsets whose CRC contributions cancel. These folds process a prefix with
+CLMUL and a suffix with XOR in parallel, then use 496 bytes of constants
+to combine them. For reflected CRC-32 with polynomial
+`0x04c11db7`, the prefix absorbs whole 96-byte strides so the last 0–95 bytes
+can share the XOR result’s final CLMUL reduction.
+
+The search matches two triples of offsets, four pairs or four triples.
+For four groups it ranks candidates from the first successful round by
+fewest XORs, then shortest span. It verifies the fold against the original
+polynomial. The generator uses up to 5.7 MiB of search space for up to eight
+rounds. It finds folds for all 112 catalogue models. Custom polynomials
+can exhaust the search budget. The generated code does no searching.
+
+[How XOR folding works](https://www.mcgougan.se/universal_crc#xor-fold) walks
+through CRC-32/ISO-HDLC. Select `xor-fold` in the online generator to see the
+identity and scratch buffer size for your polynomial.
+
+Related work includes [Glaise’s two-step reduction](https://doi.org/10.1147/rd.416.0705)
+and [Sam Russell’s Chorba](https://arxiv.org/abs/2412.16398).
 
 ## Help text
 
 ```
-universal_crc version 2.2
+universal_crc version 2.3
 Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>
 
 Usage: universal_crc [OPTION]... [KEY=VALUE]...
@@ -162,7 +204,7 @@ Generated code:
       --language=LANG   c (default, also c99) or rust (one no_std module)
   -a, --algorithm=ALGO  algorithm, see below (default byte)
       --interleave=N    CRCs calculated at once by the interleaved
-                        algorithm, also used by clmul, 1-8 (default 4)
+                        algorithm or fallback, 1-8 (default 4)
       --name=NAME       C symbol prefix and output file stem (default crc)
       --crc-type=TYPE   C only: unsigned CRC type at least as wide
                         as the default, the smallest uintN_t that fits
@@ -186,13 +228,14 @@ Algorithms:
   word         32 bits at a time, four lookups in a 1024-entry table
   interleaved  64 bits at a time, several CRCs at once, 4096-entry table
   clmul        carry-less multiplication on x86-64 and ARM64, else interleaved
+  xor-fold     AVX2 XOR folding for selected polynomials, else clmul
 
-  Rust clmul uses compile-time CPU features (x86-64 pclmulqdq or ARM64 aes).
-  clmul is the fastest on x86-64 and 64-bit ARM, and interleaved on other
-  out-of-order 64-bit CPUs. On 32-bit and in-order CPUs, word or byte
-  suits better: they cannot run many lookups at once, and the 64-bit
-  arithmetic and larger table cost more. Use bitwise, nibble or nibble2
-  where memory is tight.
+  Rust selects clmul at compile time (x86-64 pclmulqdq or ARM64 aes).
+  For longer inputs, try xor-fold on x86-64 with AVX2, SSSE3 and PCLMULQDQ.
+  For updates of 4 bytes or more, try clmul with hardware acceleration.
+  On other out-of-order 64-bit CPUs, try interleaved.
+  On 32-bit and in-order CPUs, try word or byte. Use bitwise, nibble or
+  nibble2 where memory is tight.
 
 Examples:
   universal_crc --model=CRC-32 --algorithm=word
@@ -205,44 +248,58 @@ Report bugs to Danjel McGougan <danjel@mcgougan.se>.
 
 ## Performance
 
-C results from `test/perf.sh` on an Intel Core i3-10100 with gcc 15.2 and `-O2`. The columns
-are CRC widths. The suffix r means reflected. zlib's `crc32()` is shown for comparison.
+[Explore the measurements](https://www.mcgougan.se/universal_crc#performance)
+by CRC, compiler, language and update size. The Intel Core i3-10100 runs cover
+all eight algorithms. CRC-32/ISO-HDLC also includes zlib and native zlib-ng.
+Use the chart to find the crossover for your CRC. The first size that uses
+XOR folding can be smaller than the first size where it wins.
 
-Throughput on 64 KiB buffers in GB/s (higher is better):
+Run `test/perf.sh` for a quick C comparison. For a full sweep,
+`test/bench.py` (Python 3.9+) prints one JSON document per build.
 
-```
-                  8     16   16 r     32   32 r     64   64 r
-bitwise        0.61   0.41   0.12   0.46   0.12   0.52   0.12
-nibble         0.25   0.25   0.28   0.28   0.28   0.28   0.28
-nibble2        0.42   0.38   0.42   0.38   0.42   0.41   0.42
-byte           0.61   0.47   0.52   0.47   0.52   0.53   0.52
-word           1.70   1.40   1.50   1.52   1.56   1.38   1.42
-interleaved    3.89   3.90   4.62   3.90   4.53   4.23   4.71
-clmul         22.63  22.65  27.16  22.55  27.03  22.58  27.06
-zlib                                       4.51
+```sh
+test/bench.py --cc gcc --cpu 2 --references zlib zlib-ng > gcc.json
+test/bench.py --language rust --cpu 2 --profile native --flags='-O -Ctarget-cpu=native' > rust.json
+test/bench.py --stream-mib 64 --scan --models CRC-32/ISO-HDLC --algorithms clmul xor-fold > stream.json
 ```
 
-Time of one call on 64-byte buffers in ns (lower is better):
+Omit `--cpu` outside Linux. Choose a quiet core and leave its sibling idle.
+References require development packages and `pkg-config`. Use `--profile` to
+distinguish builds of the same compiler with different flags. For a quick trial
+add `--models CRC-32/ISO-HDLC --sizes 64 1500 4096 65536 --ms 1 --runs 3`.
 
+By default the C driver reuses one cached buffer. `--stream-mib N` walks
+successive buffers in a region of N MiB, wrapping at the end. Choose a region
+larger than the last-level cache to exercise main memory. Use `--memory` to
+record the RAM configuration. `--scan` times a read-only XOR scan of the same
+data for comparison. Rust uses the same driver through a C ABI wrapper.
+
+To measure a producer and consumer on one thread, use `--copy`.
+
+```sh
+test/bench.py --copy --stream-mib 128 --models CRC-32/ISO-HDLC \
+    --algorithms clmul xor-fold --sizes 1500 4096 16384 65536 > copy.json
 ```
-                  8     16   16 r     32   32 r     64   64 r
-bitwise        66.2  137.5  514.8  120.9  512.5  103.7  511.9
-nibble        241.2  239.7  203.8  204.3  205.8  203.9  204.1
-nibble2       135.7  160.8  140.3  157.8  140.3  143.4  140.5
-byte           65.9  111.3  101.0  118.4  101.6  100.2  101.0
-word           25.7   37.7   33.2   36.4   34.1   41.2   38.5
-interleaved    22.4   22.3   19.9   22.6   19.5   20.1   19.1
-clmul          21.2   19.1   17.2   19.3   17.7   17.9   17.9
-zlib                                       97.5
-```
 
-Rust CRC-32/ISO-HDLC with `clmul` on the same CPU, measured with `test/perf.c`
-through a C ABI wrapper (rustc 1.93.1).
+Each call copies a chunk with `memcpy` and immediately checksums the destination.
+Both regions advance together and wrap at the end (128 MiB each here).
+Omit `--stream-mib` to reuse the same source and destination. The model timings
+include both operations. `copy_ns` records copying alone. Count each payload
+byte once for GB/s. Use this mode separately from `--scan`.
 
-| Compiler flags | 64 KiB | 64 bytes |
-|---|---:|---:|
-| `-O` | 4.8 GB/s | 17.1 ns |
-| `-O -C target-feature=+pclmulqdq` | 28.8 GB/s | 9.7 ns |
+Each timing is the best of seven runs by default, after calibrating the call
+count. At each size the runner checks that all implementations return the
+same CRC for the first buffer.
+The JSON records the generator hash, CPU, compiler, flags and calibration.
+`stream_mib` records the region size for streaming runs. Each model's `ns`
+arrays and the optional `scan_ns` array follow `sizes` in bytes. Divide
+bytes by nanoseconds to get GB/s. A null `cutoff` means the run has no active
+XOR fold.
+
+To publish a CRC-only run, put its JSON in `web/benchmarks/`, run
+`python3 test/bench-test.py` and rebuild with `web/build.sh`.
+
+### How the algorithms work
 
 `interleaved` calculates several CRCs at once on interleaved 64-bit words and combines them at the
 end, the interleaved word-by-word CRC described by Andrew Kadatch and Bob Jenkins in *Everything we
@@ -258,44 +315,54 @@ arithmetic and the larger table, so `word` or `byte` suits them better.
 `clmul` uses carry-less multiplication, as described by Vinodh Gopal et al. in *Fast CRC Computation
 for Generic Polynomials Using PCLMULQDQ Instruction* (Intel, 2009). The message is a polynomial, and
 a 128-bit block of it, multiplied by x^d mod P, moves forward over the d bits that follow it without
-changing the CRC. Four blocks are moved forward at a time, then combined, and the 128 bits left are
-added by table. Rust selects acceleration at compile time. The generated C checks for
-PCLMULQDQ at run time on x86-64 with GCC or Clang. On 64-bit ARM it uses PMULL when
+changing the CRC. The loop processes four 128-bit blocks at a time. Each remaining whole block
+folds into the oldest lane before the merge. The merge advances the first three lanes
+independently by 384, 256 and 128 bits, then XORs all four lanes together.
+If a partial block follows, the final 16-byte load overlaps the preceding block.
+The fold replaces the overlap with bytes from the accumulator. Barrett reduction
+then converts the final 128 bits to the CRC in four carry-less multiplications.
+
+For 4–8 bytes, two 4-byte loads form one zero-padded word. Its reduction
+takes only two carry-less multiplications. For 9–15 bytes, two overlapping
+8-byte loads form a 128-bit block. Both paths read only the supplied bytes.
+
+Non-reflected CRCs normally reverse the bytes of each input block. For widths
+up to 8 bits, the generator chooses folding constants that shift whole bytes.
+Only the final block needs reversing.
+
+Rust selects acceleration at compile time. The generated C checks for
+PCLMULQDQ and SSSE3 at run time on x86-64 with GCC or Clang, and for AVX2
+when using XOR folding. On little-endian ARM64 with NEON enabled, it uses PMULL when
 the compiler targets it (`-march=armv8-a+crypto`, or by default on Apple CPUs).
 Otherwise Clang 19 or later checks for PMULL at run time, which requires libgcc from
 GCC 14 or later or compiler-rt. GCC has no such check on ARM yet.
-Elsewhere, on CPUs without the instructions, for data shorter than 64 bytes and for the bytes after
-the last 16-byte block, it uses the `interleaved` code and its table. MSVC and clang-cl
-always use the table code.
+MSVC and clang-cl always use the table code.
 
 To force the table code, compile the generated C with `-DCRC_NO_CLMUL`. If you set
 `--name`, replace `CRC` with the upper-case prefix. For example, `--name=crc32` gives
 `-DCRC32_NO_CLMUL`.
 
-Run the script on your own machine, with your own compiler flags:
-
-```
-test/perf.sh -O3 -march=native
-```
-
-gcc 15 recognises some bit-at-a-time CRC loops and replaces them with its own code, which is why the
+GCC 15 recognises some bit-at-a-time CRC loops and replaces them with its own code, which is why the
 non-reflected `bitwise` figures differ so much from the reflected ones.
 
 ## Tests
 
-- `make check` verifies the built-in models, tests one generated implementation per algorithm
+- `make check` verifies the built-in models, tests at least one implementation per algorithm
   and checks that an invalid polynomial is rejected. It runs the binaries locally.
 - `make check-full` runs `test/test.sh`. It generates, compiles and runs test programs for
   every algorithm with widths from 1 to 64, all four combinations of refin and refout, every
   catalogue model and wider C types. They are compiled with strict warnings as errors and the
-  undefined behaviour sanitizer. `clmul` is tested both with and without carry-less
-  multiplication. If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, every catalogue
+  undefined behaviour sanitizer. Both `clmul` and `xor-fold` run with and without
+  carry-less multiplication. On Linux, guard pages check for reads outside the input buffer.
+  If `aarch64-linux-gnu-gcc` and `qemu-aarch64` are installed, every catalogue
   model is also tested with `clmul` on 64-bit ARM, with and without PMULL, and with Clang 19 or
-  later checking for it when the program runs. `CC=clang test/test.sh` tests with clang.
+  later checking for it when the program runs. If available, AVR GCC checks
+  that the CRC-64/NVME test compiles with a 16-bit object size limit.
+  `CC=clang test/test.sh` tests with Clang.
 - `make check-rust` uses `rustc` to compile a `no_std` library and run debug and optimised
-  tests. It compares all seven algorithms against C on long buffers and checks
+  tests. It compares all eight algorithms against C on long buffers and checks
   formatting if `rustfmt` is installed. On x86-64 it tests the fallback and,
-  where supported, PCLMULQDQ. With ARM64 Rust libraries, cross GCC and QEMU,
+  where supported, PCLMULQDQ with and without AVX2. With ARM64 Rust libraries, cross GCC and QEMU,
   it also tests with and without PMULL. Set `ARM_RUSTC` to use a separate cross compiler.
 - `test/perf.sh` measures the speed, as above.
 
@@ -306,6 +373,21 @@ It runs universal_crc as WebAssembly in the browser and writes its files to memo
 `web/build.sh` builds the page into `web/build`, filling in the version and help text from the
 tool. It needs clang with a WASI sysroot; on Debian and Ubuntu, the packages `clang`, `lld`,
 `wasi-libc` and `libclang-rt-dev-wasm32`.
+
+## Changes in 2.3
+
+- New `xor-fold` algorithm for long updates on x86-64 with AVX2, SSSE3 and
+  PCLMULQDQ. The generator finds a fold for all 112 catalogue models and
+  searches custom polynomials. Short calls and unsupported configurations
+  use `clmul` and its fallbacks.
+- Faster `clmul` code in C99 and Rust, including short buffers and
+  non-reflected CRCs.
+- Generated C falls back to tables on ARM64 builds with NEON disabled.
+  Generated C tests skip the long XOR-fold buffer if it exceeds `PTRDIFF_MAX`.
+- Find models by alias in the online generator, download complete file sets
+  and get build and test examples for your selection.
+- Compare algorithms by CRC, language and update size in the interactive
+  chart or run `test/bench.py` on your own hardware.
 
 ## Changes in 2.2
 

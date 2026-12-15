@@ -16,6 +16,8 @@
     --text: #e2e8f0;
     --muted: #a9b7c8;
     --accent: #70ddc9;
+    --heading: #8bc4ff;
+    --gold: #f6cf92;
     --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
   }
 
@@ -42,19 +44,34 @@
     gap: .6rem 1rem;
   }
 
-  header { align-items: baseline; }
-  header a { margin-left: auto; }
-  header, footer, .hint, .caption { color: var(--muted); font-size: .9rem; }
-  .caption { margin: .15rem 0 .9rem; }
-  h1 { margin: 0; color: white; font: bold 2.2rem/1.2 var(--mono); letter-spacing: -.05em; }
-  h2 { font-size: 1.3rem; margin: 1.5rem 0 .6rem; }
-  section { scroll-margin-top: 20rem; }
-  p { max-width: 50rem; margin: .6rem 0; }
+  header, footer, .hint { color: var(--muted); font-size: .9rem; }
+  header {
+    position: relative;
+    isolation: isolate;
+    align-items: baseline;
+    gap: .45rem 1rem;
+    padding: 1.65rem 2rem;
+    margin-bottom: .65rem;
+    border-radius: .75rem;
+    background: linear-gradient(110deg, #192738, #142634 65%, #103338);
+    box-shadow: inset 0 0 0 1px #284050;
+  }
+  header svg { position: absolute; z-index: -1; right: 0; top: 0; height: 100%; width: 40%; }
+  header p { flex-basis: 100%; margin: 0; color: #c8d6e5; font-size: 1rem; }
+  header a { color: inherit; }
+  h1 { margin: 0; color: white; font: bold 2.65rem/1.1 var(--mono); letter-spacing: -.06em; }
+  .intro { margin: 1.35rem 0; text-wrap: pretty; }
+  h2 { color: var(--heading); font-size: 1.3rem; margin: 1.5rem 0 .6rem; }
+  h2:not(:first-child) { margin-top: 2rem; }
+  h2, h3, #test { scroll-margin-top: 1.25rem; }
+  p { margin: .6rem 0; }
   a, summary { color: var(--accent); text-underline-offset: .2em; }
   a:hover, summary:hover { color: white; }
   summary { cursor: pointer; }
   details[open] > summary { margin-bottom: .6rem; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  section:focus-visible { outline: none; }
 
   nav {
     border-bottom: 1px solid var(--border);
@@ -76,7 +93,8 @@
   footer small { flex-basis: 100%; font-size: .85rem; }
   .note { color: #f6c575; font-size: .9rem; }
 
-  code { color: #f6cf92; font: .94em var(--mono); overflow-wrap: anywhere; }
+  code { color: var(--gold); font: .94em var(--mono); overflow-wrap: anywhere; }
+  h2 code { color: inherit; }
   pre {
     overflow: auto;
     padding: 1rem;
@@ -90,12 +108,63 @@
   table { border-collapse: collapse; font-size: .94rem; }
   th, td { padding: .4rem 1rem .4rem 0; border-bottom: 1px solid var(--border); text-align: left; }
   th { color: var(--muted); }
+  .bench { overflow-x: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .bench th[scope="row"] { position: sticky; left: 0; background: var(--background); }
+  .bench td, .bench th[scope="col"] { text-align: right; padding-left: .65rem; }
+  .bench td strong { color: var(--accent); }
+  .bench .reference { background: var(--surface); }
+  .bench table { width: 100%; }
+  .bench tr.selected { background: #223247; }
+  #performance details, #integration details, #how details { margin: .85rem 0; }
+  #bench-controls {
+    display: grid;
+    grid-template-columns: 1.6fr .8fr 1fr 1fr 2fr;
+    gap: .6rem 1rem;
+    margin: 1rem 0;
+  }
+  #bench-controls select { font: inherit; color: var(--text); }
+  .plot { display: grid; grid-template-columns: minmax(0, 1fr) 18rem; gap: 1.25rem; align-items: center; }
+  #legend { font-size: .86rem; font-variant-numeric: tabular-nums; width: 100%; }
+  #legend :is(th, td) { padding: .24rem .35rem; text-align: right; }
+  #legend th:first-child { text-align: left; }
+  #legend .reference { background: var(--surface); }
+  #legend label { font-size: inherit; cursor: pointer; }
+  #legend input { accent-color: var(--series); }
+  #legend input:checked + span { color: var(--series); }
+  #legend td { color: var(--muted); }
+  #legend .best td { color: var(--text); font-weight: bold; }
+  #bench-download { align-self: flex-end; }
+  #bench-unit, #bench-download { min-height: 2.4rem; }
+  #bench-meta, #bench-build { overflow-wrap: anywhere; }
+  #fold-rates { width: 100%; }
+  #fold-rates th:first-child { text-align: left; padding-left: 0; }
+  #fold-rates td.rate {
+    width: 24%;
+    background: linear-gradient(var(--surface), var(--surface)) left center / var(--bar) 80% no-repeat;
+  }
+  #fold-rates td.winner {
+    background-image: linear-gradient(#1b4946, #1b4946);
+    color: var(--accent);
+    font-weight: bold;
+  }
+  #fold-rates td:last-child { padding-right: 0; }
+
 
   /* Keep the CRC parameters together and the output controls on a separate row. */
   .generator, .fields, label { display: grid; min-width: 0; }
-  .generator { gap: .7rem; }
-  .fields { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem 1rem; }
-  .parameters { grid-template-columns: .55fr repeat(3, 1fr); }
+  .generator { gap: .85rem; grid-template-columns: minmax(0, 1fr); }
+  .fields { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem 1rem; }
+  .parameters { grid-template-columns: .55fr repeat(3, minmax(0, 1fr)); }
+  .choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .generator .toolbar { gap: .45rem 1.6rem; }
+  .generator .toolbar details[open] { flex-basis: 100%; }
+  .generator details { min-width: 0; overflow-wrap: anywhere; }
+  .generator summary { padding: .15rem 0; color: #afc8dc; }
+  #matches { display: grid; max-height: 15rem; overflow: auto; gap: .25rem; padding: .2rem; }
+  #matches button { text-align: left; }
+  #choice-help { margin-top: .2rem; }
+  #overrides { color: var(--muted); }
+  [aria-invalid="true"] { border-color: #ffaba2; }
   label { gap: .2rem; font-size: .9rem; color: var(--muted); }
   input, select, button { border: 1px solid var(--border); border-radius: .35rem; color: var(--text); }
   input, select {
@@ -111,8 +180,31 @@
   .generator details .check { margin-top: .65rem; }
   .checks { gap: .6rem 1.5rem; }
   .generator .hint { margin: 0; }
-  .generator .hint::first-letter { text-transform: uppercase; }
-  #status { color: var(--accent); font: .95rem/1.5 var(--mono); overflow-wrap: anywhere; }
+  .generator .options { padding-top: .55rem; border-top: 1px solid var(--border); }
+  .generator .model-tools { margin-top: -.5rem; }
+  .generator summary:hover { color: var(--accent); }
+  .generator .choices { margin-top: .2rem; }
+  .generator > label, .choices label { font-weight: 600; color: var(--text); }
+
+  #fold-plan { margin-top: .55rem; border-left: 3px solid var(--accent); padding-left: .85rem; }
+  #fold-plan p { margin: .25rem 0; }
+  #fold-plan summary { font-size: .9rem; }
+  .identity { color: var(--gold); font: 1rem/1.6 var(--mono); }
+  h3 { font-size: 1.05rem; color: var(--heading); margin: 1.4rem 0 .4rem; }
+  #how { max-width: 80ch; }
+  #how figure { margin: 1.3rem 0; }
+  #how figcaption { margin-top: .5rem; }
+  #fold-example th[scope="rowgroup"] { color: var(--heading); padding-top: .9rem; }
+  #fold-example :is(th, td) { padding-inline: .2rem; }
+  #fold-example th:first-child { text-align: left; }
+  #fold-example td:last-child { color: var(--accent); }
+  #how .strip { display: flex; gap: .25rem; text-align: center; }
+  #how .strip span {
+    flex: 1; background: var(--surface); padding: .6rem 0; color: var(--accent);
+    font: .9rem/1.5 var(--mono); border-top: 2px solid currentColor;
+  }
+  #how .strip span:first-child { color: var(--gold); }
+  #status { font: .95rem/1.5 var(--mono); overflow-wrap: anywhere; }
   #status.error { color: #ffaba2; }
   .result {
     display: flex;
@@ -125,8 +217,25 @@
   }
   .result details { color: var(--muted); font-size: .9rem; }
   .result details[open] { flex-basis: 100%; }
-  .result summary { color: var(--muted); }
   .toolbar, #tabs { gap: .4rem; }
+  .result .toolbar, .result .hint { flex-basis: 100%; margin: .2rem 0; }
+  .result .toolbar { margin-bottom: .6rem; }
+  .toolbar h2 { margin: 0 auto 0 0; }
+  #use-files { font-weight: 600; margin-left: auto; }
+  #check-details summary { padding-block: .2rem; }
+  #performance > .toolbar { margin: 1.6rem 0 .75rem; gap: .5rem 1rem; }
+  #bench-summary, #usage-selection { color: var(--text); font-weight: 600; }
+  .contents { line-height: 2; }
+  .contents a { display: inline-block; }
+  :is(#guide, #quick-guide) table { width: 100%; margin: .6rem 0; }
+  :is(#guide, #quick-guide) td:last-child { padding-right: 0; }
+  :is(#guide, #quick-guide) button { color: var(--gold); font: .9rem var(--mono); padding: .35rem .5rem; }
+  :is(#guide, #quick-guide) .chosen { border-color: var(--accent); color: var(--accent); }
+  :is(#guide, #quick-guide) tr > :nth-child(2) { white-space: nowrap; }
+  :is(#guide, #quick-guide) th { padding-block: .6rem; }
+  #integration, #help, #how { overflow-wrap: anywhere; }
+  .guide-note { font-size: .9rem; color: var(--muted); }
+  #bench-notice { color: var(--gold); }
   #tabs { margin-right: auto; }
   button {
     padding: .45rem .8rem;
@@ -138,19 +247,32 @@
   button:hover:enabled { border-color: var(--accent); }
   button:disabled, .output.stale { opacity: .5; }
   button[aria-selected="true"] { color: var(--accent); border-color: var(--accent); }
-  #download-file { background: var(--accent); color: var(--code); font-weight: 600; }
-  #download-file:hover:enabled { background: #9deee0; }
+  #download-all { min-height: 2.5rem; background: var(--accent); color: var(--code); font-weight: 600; }
+  #download-all:hover:enabled { background: #9deee0; }
   #source { max-height: 34rem; margin: .5rem 0; }
-  #command { white-space: pre-wrap; }
+  #command, #usage-cli { white-space: pre-wrap; }
   select { text-overflow: ellipsis; }
+
+  @media (max-width: 60rem) {
+    header svg { width: 32%; }
+    #bench-controls { gap: .5rem; }
+    #bench-controls select { font-size: .85rem; padding-inline: .3rem; }
+  }
 
   @media (max-width: 46rem) {
     main { padding-top: .9rem; }
-    header { gap: .5rem; }
-    h1 { font-size: clamp(1.4rem, 7vw, 1.65rem); }
+    header { padding: 1.2rem; gap: .4rem .8rem; }
+    header svg { width: 28%; }
+    h1 { font-size: clamp(1.45rem, 5vw, 2rem); }
     nav { gap: .3rem; justify-content: space-between; font-size: .87rem; }
+    .plot { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+    #bench-controls { grid-template-columns: 1.4fr 1fr; }
+    #bench-controls label:last-child { grid-column: 1 / -1; }
+    #legend :is(th, td) { padding-block: .32rem; }
+    #fold-rates th, #fold-rates td { font-size: .79rem; padding-inline: .2rem; }
+    #fold-rates td.rate { width: auto; }
+    #fold-rates th span { display: none; }
     .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
-    .choices { grid-template-columns: 1fr 1.35fr 1fr; }
     input, select { padding-inline: .3rem; }
     .checks { gap: .75rem; }
     #tabs { flex-basis: 100%; }
@@ -159,13 +281,55 @@
     th, td { font-size: .85rem; padding-right: .4rem; }
   }
 
+  @media (max-width: 38rem) {
+    nav { justify-content: center; gap: .15rem 1rem; margin-bottom: .85rem; }
+    nav a { padding-block: .45rem; }
+    header { padding: .95rem; margin-bottom: .45rem; }
+    header svg { width: 26%; height: 2rem; top: .8rem; right: .3rem; }
+    header a { display: none; }
+    header p { font-size: .91rem; text-wrap: balance; }
+    .intro { font-size: .94rem; margin: .9rem 0 1rem; }
+    .generator { gap: .5rem; }
+    .generator .model-tools { margin-top: -.25rem; }
+    .generator .toolbar { gap: .4rem 1rem; }
+    .generator summary, .generator .check { padding-block: .3rem; }
+    .parameters, #advanced .fields { grid-template-columns: 1fr; }
+    .choices { grid-template-columns: 1fr 1.4fr; }
+    /* Put the target above the choices to keep long algorithm names intact. */
+    :is(#guide, #quick-guide) table, :is(#guide, #quick-guide) :is(thead, tbody) { display: block; }
+    :is(#guide, #quick-guide) tr {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: .3rem .6rem;
+      padding-block: .5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    :is(#guide, #quick-guide) :is(td, th) { padding: 0; border: 0; }
+    :is(#guide, #quick-guide) tr > :first-child { grid-column: 1 / -1; }
+    :is(#guide, #quick-guide) tr > :last-child { text-align: right; }
+    :is(#guide, #quick-guide) button { padding: .45rem .25rem; font-size: .82rem; }
+    :is(#guide, #quick-guide) td { overflow-wrap: anywhere; }
+    .result h2 { font-size: 1.1rem; }
+    #status { font-size: .86rem; }
+    #legend label { min-height: 2rem; }
+    button { min-height: 2.25rem; }
+    #use-files { margin-left: 0; }
+  }
+
   @media (max-width: 24rem) {
     main { width: calc(100% - 1.25rem); }
     nav { font-size: .82rem; }
-    nav span { display: none; }
-    .choices { grid-template-columns: 1fr 1.4fr; }
     .checks { gap: .5rem; }
     button { padding-inline: .4rem; }
+  }
+
+  @media (max-width: 22rem) {
+    nav { column-gap: .85rem; }
+    header { gap: .35rem .5rem; padding: .8rem; font-size: .8rem; }
+    header svg { width: 22%; top: .6rem; }
+    h1 { font-size: 1.28rem; }
+    #bench-controls { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 <noscript><style>#generate > :not(noscript) { display: none; }</style></noscript>
@@ -177,46 +341,86 @@
 <h1>universal_crc</h1>
 <span>@VERSION@</span>
 <a href="https://github.com/dmcgougan/universal_crc">GitHub</a>
+<p>High-performance CRCs in C99 and Rust</p>
+<!-- The four rows encode the CRC-32 check value 0xcbf43926, MSB first. -->
+<svg viewBox="0 0 360 128" aria-hidden="true" focusable="false">
+<defs>
+<linearGradient id="trace">
+<stop stop-color="#8bc4ff" stop-opacity="0"/>
+<stop offset="1" stop-color="#70ddc9"/>
+</linearGradient>
+<pattern id="bits" width="18" height="18" patternUnits="userSpaceOnUse">
+<rect x="3" y="3" width="12" height="12" rx="2" fill="#30505d"/>
+</pattern>
+</defs>
+<g fill="none" stroke="url(#trace)" stroke-width="1.5">
+<path d="M0 13H92L116 37H180 M24 43H78L90 55H180 M0 91H62L80 73H180 M36 115H116L140 91H180"/>
+<path d="M30 26H84L113 55 M25 104H87L118 73" opacity=".6"/>
+</g>
+<g transform="translate(184 28)">
+<rect width="144" height="72" fill="url(#bits)"/>
+<path stroke="#70ddc9" stroke-width="12" stroke-linecap="round" stroke-dasharray=".01 17.99"
+      d="M9 9h19 M81 9h1 M117 9h19 M9 27h55 M99 27h1"/>
+<path stroke="#8bc4ff" stroke-width="12" stroke-linecap="round" stroke-dasharray=".01 17.99"
+      d="M45 45h37 M135 45h1 M45 63h1 M99 63h19"/>
+</g>
+</svg>
 </header>
-<p class="caption">Generate portable, high-performance C99 and Rust code for CRCs from 1 to 64 bits.</p>
 @PREVIEW@
 
 <nav aria-label="Sections">
 <a href="#generate">Generator</a>
-<a href="#download">Usage</a>
 <a href="#performance">Performance</a>
-<a href="#help">CLI<span> reference</span></a>
+<a href="#integration">Integration</a>
+<a href="#help">Command line</a>
+<a href="#how">How it works</a>
 </nav>
 
 <section id="generate" aria-label="Generator">
 <noscript>
-<p class="note">The online generator needs JavaScript. You can also download the command-line tool below.</p>
+<p class="note">The online generator needs JavaScript. You can also <a href="#help">run it offline</a>.</p>
 </noscript>
-<form class="generator" id="generator" autocomplete="off">
-<label>Model
+<p class="intro">Choose a standard CRC or define your own, from 1 to 64 bits.
+Your browser generates standalone source files as you change the settings.</p>
+<form class="generator" id="generator" autocomplete="off" inert>
+<label>CRC model
 <select id="model"><option value="">Custom</option></select>
 </label>
-
+<div class="toolbar model-tools">
+<details id="find-model">
+<summary>Find by name or alias</summary>
+<p class="hint">Check the exact name. CRC-32 and CRC-32C give different results.</p>
+<label>Search the catalogue
+<input type="search" id="model-search" spellcheck="false" placeholder="Try PKZIP or CRC-32C">
+</label>
+<p class="hint" id="search-status" role="status"></p>
+<div id="matches"></div>
+</details>
+<details id="parameters">
+<summary>CRC parameters</summary>
+<p id="aliases" class="hint"></p>
+<p>Enter the polynomial in normal form without its highest term.
+For CRC-32 use <code>0x04c11db7</code>, even with reflection enabled.</p>
 <div class="fields parameters">
 <label>Width (bits)
 <input type="number" id="width" min="1" max="64" value="32">
 </label>
-<label>Polynomial
+<label>Polynomial (hex)
 <input type="text" id="poly" spellcheck="false" value="0x04c11db7">
 </label>
-<label>Initial value
+<label>Initial value (hex)
 <input type="text" id="init" spellcheck="false" value="0xffffffff">
 </label>
-<label>Final XOR
+<label>Final XOR (hex)
 <input type="text" id="xorout" spellcheck="false" value="0xffffffff">
 </label>
 </div>
-
 <div class="checks">
 <label class="check"><input type="checkbox" id="refin" checked> Reflect input</label>
 <label class="check"><input type="checkbox" id="refout" checked> Reflect output</label>
 </div>
-
+</details>
+</div>
 <div class="fields choices">
 <label>Language
 <select id="language">
@@ -225,22 +429,40 @@
 </select>
 </label>
 <label>Algorithm
-<select id="algorithm"></select>
+<select id="algorithm" aria-describedby="algorithm-description"></select>
+</label>
+</div>
+<div>
+<p class="hint" id="algorithm-description"></p>
+<details id="fold-plan" hidden>
+<summary>Fold details</summary>
+<strong id="fold-kind"></strong>
+<p class="hint" id="fold-storage"></p>
+<p id="fold-equation" class="identity"></p>
+<p id="fold-action"></p>
+<p class="hint">Here b = x<sup>8</sup> advances one byte and P is the CRC polynomial.</p>
+<a href="#xor-fold">How XOR folding works</a>
+</details>
+<details id="choice-help">
+<summary>Help me choose</summary>
+<p>Every algorithm gives the same CRC. The choice affects speed and storage.
+Consider how many bytes you pass per call, even when processing a large file.</p>
+<div id="quick-guide"></div>
+<a href="#performance">Compare performance</a>
+</details>
+</div>
+<div class="toolbar options">
+<details id="advanced">
+<summary>Advanced options <span id="overrides"></span></summary>
+<div class="fields">
+<label><span id="name-label">Function and file prefix</span>
+<input type="text" id="name" spellcheck="false" value="crc">
 </label>
 <label id="interleave-field">Interleave
 <select id="interleave">
 <option>1</option><option>2</option><option>3</option><option selected>4</option>
 <option>5</option><option>6</option><option>7</option><option>8</option>
 </select>
-</label>
-</div>
-<p class="hint" id="algorithm-description"></p>
-
-<details>
-<summary>More options</summary>
-<div class="fields">
-<label><span id="name-label">Function and file prefix</span>
-<input type="text" id="name" spellcheck="false" value="crc">
 </label>
 <label id="crc-type-field">CRC type
 <input type="text" id="crc-type" spellcheck="false" placeholder="smallest uintN_t">
@@ -249,190 +471,538 @@
 <input type="text" id="table-type" spellcheck="false" placeholder="the CRC type">
 </label>
 </div>
-<label class="check"><input type="checkbox" id="test"> Include tests</label>
+<p id="interleave-help">Interleave controls parallel table lookups. Setting it to 1 halves the
+interleaved table from 4096 to 2048 entries, including in the portable fallback.</p>
 </details>
+<label class="check"><input type="checkbox" id="test"> Include tests</label>
+</div>
 </form>
 
 <div class="result">
+<div class="toolbar">
+<h2>Generated code</h2>
+<button type="button" id="download-all" disabled>Download ZIP</button>
+</div>
 <span id="status" role="status">Loading the generator…</span>
 <details id="check-details" hidden>
-<summary>Check details</summary>
-<p>The check value is the CRC of the ASCII string <code>123456789</code>.</p>
-<p id="aliases"></p>
+<summary>Verify the CRC</summary>
+<p>Compare the CRC of the nine ASCII bytes <code>123456789</code> (no newline)
+with the check value in your specification. Generated tests verify the implementation
+against a reference for the selected model. They can pass even for the wrong model.</p>
 </details>
+<a id="use-files" href="#integration" hidden>Use these files</a>
+<p class="hint">Generated code is free to use without conditions, including in commercial products.</p>
 </div>
 
 <div class="output" id="output">
 <div class="toolbar">
 <div id="tabs" role="tablist" aria-label="Generated files"></div>
-<button type="button" id="copy" disabled>Copy</button>
+<button type="button" id="copy" aria-live="polite" disabled>Copy</button>
 <button type="button" id="download-file" disabled>Download file</button>
-<button type="button" id="download-all" disabled>Download ZIP</button>
 </div>
 <pre id="source" role="tabpanel" tabindex="0"><code id="code"></code></pre>
-<details>
+<details id="equivalent" hidden>
 <summary>Equivalent command line</summary>
 <pre><code id="command"></code></pre>
 </details>
 </div>
-<p class="hint">Generated code is free to use without conditions, including in commercial products.</p>
-</section>
-
-<section id="download" aria-label="Usage">
-<h2>Build the generator</h2>
-<p>Download <a href="universal_crc.c?v=@ASSETS@" download>universal_crc.c (@VERSION@)</a>
-and compile it with any C99 compiler. The output directory must already exist.</p>
-<pre><code>cc -Os -o universal_crc universal_crc.c
-mkdir -p src</code></pre>
-
-<h2>C99</h2>
-<p>Generate <code>crc.h</code> and <code>crc.c</code>. Add <code>--test</code> to include
-a test program that checks the result against the reference implementation.</p>
-<pre><code>./universal_crc -m CRC-32 -a clmul --test -o src
-cc -O2 -o crc_test src/crc.c src/crc_test.c
-./crc_test</code></pre>
-<p>Compile <code>crc.c</code> with your program. The header works with C++ too.</p>
-<pre><code>#include "crc.h"
-
-uint32_t result = crc_calc(data, len);
-
-/* For streaming input */
-uint32_t state = crc_init();
-state = crc_update(state, part1, len1);
-state = crc_update(state, part2, len2);
-result = crc_final(state);</code></pre>
-<p>The generated C uses <code>&lt;stdint.h&gt;</code> types and works with either byte order.</p>
-
-<h2>Rust</h2>
-<p>Generate a dependency-free <code>no_std</code> module. With <code>--test</code>,
-the tests are part of <code>crc.rs</code>.</p>
-<pre><code>./universal_crc --language=rust -m CRC-32 -a clmul --test -o src
-rustc --edition=2021 --test src/crc.rs -o crc_test
-./crc_test</code></pre>
-<p>Declare <code>mod crc;</code> in <code>src/main.rs</code> or <code>src/lib.rs</code>.
-Pass byte slices to the generated functions.</p>
-<pre><code>let result = crc::calc(data);
-
-// For streaming input
-let state = crc::update(crc::init(), part1);
-let result = crc::finalize(crc::update(state, part2));</code></pre>
-
-<h2>Older versions</h2>
-<p><a href="/v1_3a/universal_crc.c">universal_crc 1.3a</a> (2011) uses a different command line.</p>
 </section>
 
 <section id="performance" aria-label="Performance">
+<div class="toolbar">
 <h2>Choosing an algorithm</h2>
+<a href="#measurements">Jump to measurements</a>
+</div>
+<p>Choose the CRC your protocol requires. All eight algorithms give the same answer.
+They trade speed against table space and CPU requirements.</p>
+<div id="guide">
 <table>
-<thead><tr><th>Target</th><th>Algorithm</th><th>Table entries</th></tr></thead>
+<thead><tr><th>Target</th><th>Algorithm</th><th>CRC table entries</th></tr></thead>
 <tbody>
-<tr><td>x86-64 or ARM64 with carry-less multiplication</td><td><code>clmul</code></td><td>4096</td></tr>
+<tr><td>Most x86-64 and ARM64 desktops and servers</td><td><code>clmul</code></td><td>4096 (256 in accelerated Rust)</td></tr>
+<tr><td>Long updates on x86-64 with AVX2, SSSE3 and PCLMULQDQ</td><td><code>xor-fold</code></td><td>Same as <code>clmul</code></td></tr>
 <tr><td>Other out-of-order 64-bit CPUs</td><td><code>interleaved</code></td><td>4096</td></tr>
-<tr><td>32-bit or in-order CPUs</td><td><code>word</code> or <code>byte</code></td><td>1024 or 256</td></tr>
-<tr><td>Limited table space</td><td><code>nibble2</code> or <code>nibble</code></td><td>32 or 16</td></tr>
+<tr><td>Microcontrollers and 32-bit CPUs</td><td><code>byte</code> or <code>word</code></td><td>256 or 1024</td></tr>
+<tr><td>Limited table space</td><td><code>nibble</code> or <code>nibble2</code></td><td>16 or 32</td></tr>
 <tr><td>No table</td><td><code>bitwise</code></td><td>0</td></tr>
 </tbody>
 </table>
-<p class="hint">The online generator defaults to <code>clmul</code>, the CLI to <code>byte</code>.
-With <code>--interleave=1</code>, both <code>clmul</code> and <code>interleaved</code> use
-2048 entries. Accelerated Rust <code>clmul</code> also uses 2048 at levels 4–8.</p>
-
-<h2>Hardware acceleration</h2>
-<p><code>clmul</code> uses the <code>interleaved</code> code for inputs shorter than 64 bytes
-and when hardware acceleration is unavailable.</p>
-<p><strong>C99</strong> checks for PCLMULQDQ at run time on x86-64 with GCC or Clang.
-On 64-bit ARM it uses PMULL when the compiler targets it (<code>-march=armv8-a+crypto</code>
-or by default on Apple CPUs). Otherwise Clang 19 or later checks for PMULL at run time.</p>
-<p><strong>Rust</strong> selects acceleration at compile time. Enable
-<code>-C target-feature=+pclmulqdq</code> on x86-64 or <code>-C target-feature=+aes</code>
-on ARM64 only if every target CPU supports it. The default x86-64 build uses the table fallback.</p>
-
-<h2>Benchmarks</h2>
-<p>
-Generated C was measured with <code>test/perf.sh</code> on an Intel Core i3-10100
-using GCC 15.2 and <code>-O2</code>. The columns give CRC widths. The suffix r means reflected.
-For comparison, zlib's <code>crc32()</code> computes CRC-32/ISO-HDLC.
-</p>
-
-<p>Throughput on 64 KiB buffers in GB/s (higher is better)</p>
-
-<pre>
-                  8     16   16 r     32   32 r     64   64 r
-bitwise        0.61   0.41   0.12   0.46   0.12   0.52   0.12
-nibble         0.25   0.25   0.28   0.28   0.28   0.28   0.28
-nibble2        0.42   0.38   0.42   0.38   0.42   0.41   0.42
-byte           0.61   0.47   0.52   0.47   0.52   0.53   0.52
-word           1.70   1.40   1.50   1.52   1.56   1.38   1.42
-interleaved    3.89   3.90   4.62   3.90   4.53   4.23   4.71
-clmul         22.63  22.65  27.16  22.55  27.03  22.58  27.06
-zlib                                       4.51
-</pre>
-
-<p>Time of one call on 64-byte buffers in ns (lower is better)</p>
-
-<pre>
-                  8     16   16 r     32   32 r     64   64 r
-bitwise        66.2  137.5  514.8  120.9  512.5  103.7  511.9
-nibble        241.2  239.7  203.8  204.3  205.8  203.9  204.1
-nibble2       135.7  160.8  140.3  157.8  140.3  143.4  140.5
-byte           65.9  111.3  101.0  118.4  101.6  100.2  101.0
-word           25.7   37.7   33.2   36.4   34.1   41.2   38.5
-interleaved    22.4   22.3   19.9   22.6   19.5   20.1   19.1
-clmul          21.2   19.1   17.2   19.3   17.7   17.9   17.9
-zlib                                       97.5
-</pre>
-
-<p>
-<strong>Rust CRC-32/ISO-HDLC</strong> with <code>clmul</code> on the same CPU,
-measured with <code>test/perf.c</code> through a C ABI wrapper (rustc 1.93.1).
-</p>
-
-<pre>
-Compiler flags                        64 KiB     64 bytes
--O                                  4.8 GB/s      17.1 ns
--O -C target-feature=+pclmulqdq     28.8 GB/s       9.7 ns
-</pre>
-
+</div>
+<p class="hint">For Rust, enable CPU features at compile time to use hardware acceleration. <a href="#integration">Build instructions</a></p>
 <details>
-<summary>How interleaving and folding work</summary>
-<p>
-<code>interleaved</code> calculates several CRCs at once on interleaved 64-bit words and combines
-them at the end. See Andrew Kadatch and Bob Jenkins in
-<em>Everything we know about CRC but afraid to forget</em> (2010). An out-of-order CPU can then do
-many table lookups at the same time. Words left over, and buffers too short to interleave, are
-added 8 bytes at a time, so it is also fast on short buffers.
-</p>
+<summary>How do call size and table space affect the choice?</summary>
+<p>Count the bytes in each call to <code>update</code>. For CRC-32/ISO-HDLC,
+<code>xor-fold</code> can fold a single 64 KiB call on supported x86-64 CPUs.
+Sixty-four 1 KiB calls use <code>clmul</code> instead and give the same final CRC.</p>
+<p>The default C99 <code>clmul</code> table for CRC-32 occupies 16 KiB.
+Calls shorter than four bytes access at most 1 KiB of it.
+Hardware acceleration handles longer calls without table lookups.
+Without acceleration, calls under eight bytes use the byte table and
+longer calls use <code>interleaved</code>.</p>
+<p>On a small processor, start with <code>byte</code> if the table fits.
+For CRC-32 with only 64 bytes to spare, choose <code>nibble</code>.
+The second table in <code>nibble2</code> raises the cost to 128 bytes.</p>
+<p><a href="#how">How the algorithms work</a></p>
+</details>
 
-<p>
-<code>clmul</code> uses carry-less multiplication, as described by Vinodh Gopal et al. in <em>Fast
-CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction</em> (Intel, 2009). A 128-bit
-block of the message, multiplied by a constant, moves forward over the data that follows it without
-changing the CRC.
-</p>
+<div class="toolbar">
+<h2 id="measurements">Measurements</h2>
+<button id="bench-sync" type="button" disabled>Use generator selection</button>
+</div>
+<noscript>Enable JavaScript for the interactive benchmarks.</noscript>
+<div id="bench-panel" hidden>
+<div id="bench-controls">
+<label>CRC model<select id="bench-model"></select></label>
+<label>Language<select id="bench-lang"></select></label>
+<label>Bytes per call<select id="bench-size"></select></label>
+<label>Input<select id="bench-input"></select></label>
+<label>CPU and compiler<select id="bench-run"></select></label>
+</div>
+<p class="hint" id="bench-build"></p>
+<p id="bench-notice" hidden></p>
+<p id="bench-summary" role="status"></p>
+<div class="plot">
+<div id="chart"></div>
+<table id="legend" aria-label="Algorithms and results at the selected update size">
+<thead><tr><th>Show</th><th>GB/s</th><th>ns/call</th></tr></thead>
+<tbody></tbody>
+</table>
+</div>
+<p id="input-note" class="hint"></p>
+<p class="hint">Check the algorithms you want to plot. Select a point or use the arrow keys
+to change the number of bytes per call. Higher GB/s and lower ns/call are better.
+<span id="ref-key">Dashed lines show reference measurements.</span>
+The fastest generated implementation is in bold.</p>
+<p id="fold-note"></p>
+<details>
+<summary>Exact results by update size</summary>
+<div class="toolbar">
+<label>Units<select id="bench-unit"><option>GB/s</option><option>ns/call</option></select></label>
+<button id="bench-download" type="button">Download JSON</button>
+</div>
+<div class="bench"><table id="exact"></table></div>
+</details>
+<details>
+<summary>Compare CPUs, compilers and languages</summary>
+<p id="compare-note" class="hint"></p>
+<div class="bench"><table id="compare"></table></div>
+</details>
+<details>
+<summary>How these numbers were measured</summary>
+<p id="bench-meta"></p>
+<p>These are recorded timings on the listed hardware with default table settings.
+Each call computes a separate CRC. The Rust module runs through a C ABI wrapper.
+The JSON download includes all measured
+models and sizes for the selected build, with timings in nanoseconds.</p>
+</details>
+
+<details id="fold-comparison">
+<summary>When does <code>xor-fold</code> help?</summary>
+<p>The CRC polynomial affects how many XORs are needed and how much data
+it takes to make folding worthwhile. Try different call sizes to see where
+<code>xor-fold</code> overtakes <code>clmul</code> for a given CRC.</p>
+<div class="toolbar">
+<label>Bytes per call<select id="fold-size"></select></label>
+<span id="fold-caption" class="hint"></span>
+</div>
+<div class="bench">
+<table aria-label="Throughput in GB/s" id="fold-rates">
+<thead><tr><th scope="col">CRC</th><th scope="col"><span>XOR </span>Starts</th>
+<th scope="col">clmul</th><th scope="col">xor-fold</th><th scope="col">Ratio</th></tr></thead>
+<tbody></tbody>
+</table>
+</div>
+<p class="hint">Throughput in GB/s. ✓ marks updates that use XOR folding. A ratio above 1× favours
+<code>xor-fold</code>. The actual crossover depends on the CPU, compiler and alignment.</p>
+<p>The generator finds a fold for all 112 catalogue models and searches custom
+polynomials at generation time. The generated header shows the start size or
+reports a fallback. Unsupported CPUs and search misses use <code>clmul</code>
+and its fallbacks. Allow for extra code and up to 4 KiB of scratch buffers.</p>
+<p><a href="#xor-fold">How XOR folding works</a> · A worked CRC-32 example</p>
+</details>
+</div>
+
+</section>
+
+<section id="integration" aria-label="Integration">
+<h2>Using your generated files</h2>
+<p id="usage-empty">Choose a CRC and download your files in the <a href="#generate">generator</a>.
+The examples below use the default names.</p>
+<div id="usage-current" hidden>
+<p><strong id="usage-selection"></strong><br><code id="usage-files"></code></p>
+<p id="usage-c">Compile <code id="usage-source"></code> with your program and include
+<code id="usage-header"></code>. The header works with C++ too.</p>
+<p id="usage-rust">Put the module beside <code>src/main.rs</code> or <code>src/lib.rs</code>
+and declare it as shown below. The module works in <code>no_std</code> projects.
+The example uses the standard library to print the result.</p>
+<p class="note" id="usage-crate">Keep this filename separate from your crate root.
+In an existing project, rename the module and adjust the path before adding it.</p>
+<p class="note" id="usage-types">If you chose your own typedefs, make their declarations
+available when compiling every C file.</p>
+<h3>Check the result</h3>
+<p>Put the downloaded files in a fresh directory, extracting the ZIP if needed.
+Save this program there as <code id="usage-demo"></code>.</p>
+<pre><code id="usage-example"></code></pre>
+<pre><code id="usage-build"></code></pre>
+<p>For the nine ASCII bytes <code>123456789</code>, expect <code id="usage-check"></code>.
+Also check a sample from your protocol to confirm you chose the right CRC.</p>
+<details>
+<summary>Process data in chunks</summary>
+<p>Replace the calculation in the example with these lines. Keep the state
+between updates and finalize only after the last chunk.</p>
+<pre><code id="usage-stream"></code></pre>
+</details>
+<details>
+<summary>Run the generated tests</summary>
+<div id="usage-tests">
+<p>The tests compare your implementation with the generator’s reference results.</p>
+<pre><code id="usage-test-command"></code></pre>
+<p id="usage-test-result"></p>
+</div>
+<p id="usage-no-tests">Select <a href="#test">Include tests</a> in the generator and
+download the updated files, even if the filenames stay the same.</p>
+</details>
+<details id="usage-acceleration">
+<summary>Enable hardware acceleration</summary>
+<div id="usage-accel-c">
+<p>On x86-64, GCC and Clang builds check CPU support at run time, including
+PCLMULQDQ and SSSE3<span id="usage-avx"> and AVX2 for XOR folding</span>.
+MSVC and clang-cl use table code.</p>
+<p>On ARM64, PMULL is enabled on Apple CPUs or with
+<code>-march=armv8-a+crypto</code>. Use this flag only if all target CPUs
+support it. Otherwise Clang 19 or later can check at run time with
+GCC 14 or newer libgcc, or compiler-rt. GCC uses the table fallback
+without a PMULL target.</p>
+<p>To force the table implementation, add <code id="usage-disable"></code>
+when compiling the C source.</p>
+</div>
+<div id="usage-accel-rust">
+<p>Rust selects acceleration at compile time. Without the required CPU
+features the module uses table lookups. Add flags to <code>rustc</code>
+only if every CPU running the binary supports them.</p>
+<p>On x86-64 use <code>-C target-feature=+pclmulqdq</code>. Adding
+<code>+ssse3</code> speeds up partial blocks and byte reversal.
+<span id="usage-xor">For XOR folding use
+<code>-C target-feature=+pclmulqdq,+ssse3,+avx2</code>.</span></p>
+<p>On ARM64 use <code>-C target-feature=+aes</code> for PMULL.</p>
+</div>
+</details>
+<p><a href="#generate">Back to the generator</a> · Download a new copy after changing settings.</p>
+</div>
+
+<details id="usage-generic-c">
+<summary>C99 example with default filenames</summary>
+<p>Compile <code>crc.c</code> with your application. Include the header and
+pass a pointer and a length in bytes.</p>
+<pre><code>#include "crc.h"
+
+uint32_t example(const void *data, size_t len)
+{
+    return crc_calc(data, len);
+}</code></pre>
+<p class="hint">This example uses CRC-32. Choose a matching result type for other widths.</p>
+</details>
+<details id="usage-generic-rust">
+<summary>Rust example with the default module name</summary>
+<p>Put <code>crc.rs</code> beside <code>src/main.rs</code> and pass a byte slice.</p>
+<pre><code>mod crc;
+
+fn main() {
+    println!("{:#x}", crc::calc(b"123456789"));
+}</code></pre>
 </details>
 </section>
 
-<section id="help" aria-label="CLI reference">
-<h2>Command-line examples</h2>
+<section id="help" aria-label="Command line">
+<h2 id="download">Build the generator</h2>
+<p>For offline use and automated builds, download
+<a href="universal_crc.c?v=@ASSETS@" download>universal_crc.c (@VERSION@)</a>
+and compile it with a C99 compiler. Create an output directory first.</p>
+<pre><code>cc -Os -o universal_crc universal_crc.c
+mkdir -p src</code></pre>
+<div id="usage-reproduce" hidden>
+<h3>Reproduce your selection</h3>
+<p>Generate the same files as the <a href="#generate">browser form</a> in
+<code>src</code>. Existing files with the same names will be replaced.</p>
+<pre><code id="usage-cli"></code></pre>
+</div>
+<h3>Examples</h3>
 <p>List the built-in <a href="https://reveng.sourceforge.io/crc-catalogue/">CRC catalogue</a>
 models, generate a Rust module for CRC-32C, or specify a custom CRC in hexadecimal.</p>
 <pre><code>./universal_crc --list-models
-./universal_crc --language=rust -m CRC-32C -a clmul -o .
+./universal_crc --language=rust -m CRC-32C -a clmul -o src
 ./universal_crc --width=16 --poly=1021 --init=ffff -a byte</code></pre>
+<p>Without <code>-o</code>, the generator writes a single file to standard
+output. The default algorithm is <code>byte</code> on the command line
+and <code>clmul</code> in the browser.</p>
 <h2>Options and algorithms</h2>
 <pre>
 @HELP@
 </pre>
+<h3>Older versions</h3>
+<p><a href="/v1_3a/universal_crc.c">universal_crc 1.3a</a> (2011) uses a different command line.</p>
+</section>
+
+<section id="how" aria-label="How it works">
+<h2>How CRC algorithms get faster</h2>
+<p>A CRC update depends on the result of the previous update. How much work
+can we do before we need that result? Follow the same CRC-32/ISO-HDLC
+calculation from single bits to whole blocks, or
+<a href="#performance">compare the algorithms</a> on measured workloads.</p>
+<p class="contents"><a href="#bitwise">Bitwise</a> ·
+<a href="#tables">Lookup tables</a> ·
+<a href="#interleaving">Interleaving</a> ·
+<a href="#clmul">Carry-less multiplication</a> ·
+<a href="#xor-fold">XOR folding</a></p>
+
+<h3 id="bitwise">One bit at a time</h3>
+<p>Take the first character of <code>123456789</code>. For this reflected CRC,
+<code>bitwise</code> XORs the ASCII byte <code>0x31</code> into the low end
+of the initial register, giving <code>0xffffffce</code>. Shift right once.
+If the bit that fell off was 1, XOR in the reflected polynomial.
+Repeat for all eight bits.</p>
+<pre><code>crc ^= byte;
+for (int i = 0; i &lt; 8; i++) {
+    crc = (crc &amp; 1) ? (crc &gt;&gt; 1) ^ 0xedb88320 : crc &gt;&gt; 1;
+}</code></pre>
+<p>The running state is now <code>0x7c231048</code>. Each of those eight
+steps needed the previous result. Can we predict all eight at once?</p>
+
+<h3 id="tables">Replacing shifts with lookup tables</h3>
+<p>The low byte determines all eight shift decisions. The generator works
+out the effect of every possible low byte in advance. Here <code>byte</code>
+looks up entry <code>0xce</code> and combines it with the shifted register.</p>
+<pre><code>0x00ffffff ^ 0x7cdcefb7 = 0x7c231048</code></pre>
+<p>One lookup gives the same state. The trade-off is storage. With four
+bytes per entry, a byte table takes 1 KiB. Splitting each byte into two
+four-bit halves lets <code>nibble</code> reuse a single 64-byte table.
+<code>nibble2</code> uses two such tables so the lookups can run in parallel.
+<code>word</code> extends the idea to four bytes at once with four byte
+tables, 4 KiB in total.</p>
+
+<h3 id="interleaving">Giving the CPU independent work</h3>
+<p>On long inputs, <code>interleaved</code> maintains several partial CRCs.
+With the default four, each handles every fourth 64-bit word. While a
+lookup for word 0 is in progress, the CPU can start on words 1, 2 and 3.</p>
+<figure>
+<div class="strip" aria-hidden="true">
+<span>0<br>↓<br>4<br>↓<br>8</span>
+<span>1<br>↓<br>5<br>↓<br>9</span>
+<span>2<br>↓<br>6<br>↓<br>10</span>
+<span>3<br>↓<br>7<br>↓<br>11</span>
+</div>
+<figcaption class="hint">Read across for input order, down for one partial
+CRC. The first follows words 0, 4, 8 and so on. The other three start
+one, two and three words later.</figcaption>
+</figure>
+<p>The tables account for the three skipped words between updates.
+The last group combines the partial results in message order.
+This keeps one CPU core busy without creating threads.</p>
+
+<h3 id="clmul">Advancing blocks with carry-less multiplication</h3>
+<p>In ordinary multiplication, overlapping partial products add with carries.
+A carry-less multiply combines them with XOR. For example, in binary,
+<code>11 × 11</code> becomes <code>110 ⊕ 011 = 101</code>.
+That’s exactly how CRC polynomials multiply.</p>
+<p>For a 32-byte input, <code>clmul</code> uses precomputed constants to move
+the contribution of the first 16 bytes into the last 16. This is called
+<strong>folding</strong>. One block remains to reduce to the CRC.
+On supported CPUs, hardware instructions can do this without a table lookup.</p>
+<details>
+<summary>Folding constants, short inputs and the final reduction</summary>
+<p>Moving a contribution forward by <em>d</em> bits uses a multiplier
+derived from x<sup>d</sup> modulo the CRC polynomial.
+On long inputs, the main loop processes four 128-bit blocks at a time.
+Each remaining whole block folds into the oldest of the four partial
+results. The merge advances the first three by 384, 256 and 128 bits
+and XORs all four together.</p>
+<p>For a partial final block, the last 16-byte load overlaps the preceding
+block. The fold replaces the overlap with bytes from the accumulator.
+Barrett reduction converts the final 128 bits to the CRC in four
+carry-less multiplications.</p>
+<p>For 4–8 bytes, two 4-byte loads form one zero-padded word. Its reduction
+takes only two carry-less multiplications. For 9–15 bytes, two overlapping
+8-byte loads form a 128-bit block. Both paths read only the supplied bytes.
+Shorter inputs use the byte table.</p>
+<p>Non-reflected CRCs normally reverse the bytes of each input block.
+For widths up to 8 bits, the generator chooses folding constants that shift
+whole bytes. Only the final block needs reversing.</p>
+</details>
+<p>See <a href="#integration">Integration</a> for CPU features and build options.</p>
+
+<h2 id="xor-fold">How XOR folding works</h2>
+<p>For long inputs, <code>xor-fold</code> can replace some multiplications
+with vector XORs. The CPU can often do both at once. The polynomial
+determines which bytes we can combine, and how much work that saves.
+<a href="#payoff">Jump to the measurements</a> or follow one byte below.</p>
+<p>Imagine a cursor moving through a message from left to right. At each
+step we move the current byte’s contribution to the CRC into a few bytes
+further ahead. That leaves a zero under the cursor. As the cursor advances,
+the run of zeros grows and the part still to process gets shorter.
+<strong>The checksum stays the same after every step.</strong></p>
+
+<h3>One byte, four destinations</h3>
+<p>Use a 1024-byte message to illustrate the arithmetic for CRC-32/ISO-HDLC.
+The generated code waits for 4096 bytes per call before using this fold.</p>
+<p>Number the bytes from zero. Suppose the first byte is <code>A5</code>. For this CRC we can
+XOR that value into bytes 145, 183, 211 and 300, then clear byte 0.
+For example, if byte 145 held <code>12</code>, it now holds
+<code>12 ⊕ A5 = B7</code>.</p>
+<figure>
+<div class="strip">
+<span>0<br>A5<br>↓<br>00</span>
+<span>145<br>12<br>↓<br>B7</span>
+<span>183<br>F0<br>↓<br>55</span>
+<span>211<br>00<br>↓<br>A5</span>
+<span>300<br>FF<br>↓<br>5A</span>
+</div>
+<figcaption class="hint">Byte position, then the hexadecimal value before and after
+XOR with A5. At the cursor, A5 ⊕ A5 = 00. All other bytes stay as they were.</figcaption>
+</figure>
+<p>Move the cursor to byte 1. Its four destinations are now 146, 184, 212
+and 301. Repeat the same operation with the value at byte 1. The first two
+bytes are now zero.</p>
+<p>When the cursor reaches byte 145, it picks up <strong>B7</strong>, including
+the contribution from byte 0. That’s how earlier bytes keep travelling
+forward. After 724 steps only the last 300 bytes can still be nonzero.</p>
+<p>Why is that useful? With a zero initial register, we can skip leading zeros
+because they leave the register at zero. For a nonzero register, we need
+to advance the incoming register past those zeros. We can do that in one
+polynomial calculation instead of processing them byte by byte.</p>
+<p>Think of the example as working on a copy. The generated
+code keeps the input intact and folds whole vectors at a time.</p>
+
+<h3>Why those four distances?</h3>
+<p>A CRC is a polynomial remainder. Adding a multiple of the divisor leaves
+the remainder unchanged. Here the coefficients are bits, so addition is XOR.
+Moving a contribution one byte earlier multiplies it by <em>b</em> = x<sup>8</sup>.</p>
+<p>For CRC-32/ISO-HDLC, the divisor P has the full hexadecimal representation
+<code>0x104c11db7</code>, including its leading bit. The following sum is divisible by P.</p>
+<p class="identity">b<sup>300</sup> + b<sup>155</sup> + b<sup>117</sup> + b<sup>89</sup> + 1</p>
+<p>Read the exponents as distances back from the last byte.
+Subtract each from 300 and you get the five positions in the diagram.
+Multiplying the whole sum by the byte value and shifting it anywhere in
+the message still gives a multiple of P. The initial value and final XOR
+are unchanged because the message length stays the same.</p>
+<details>
+<summary>Verify the identity in Python</summary>
+<p>Each set bit represents one term. Cancel the highest remaining term
+with a shifted copy of P until the remainder fits in 32 bits.</p>
+<pre><code>p = 0x104c11db7
+q = sum(1 &lt;&lt; (8 * i) for i in (300, 155, 117, 89, 0))
+while q.bit_length() &gt; 32:
+    q ^= p &lt;&lt; (q.bit_length() - 33)
+assert q == 0</code></pre>
+</details>
+
+<h3>How the generator finds a fold</h3>
+<p>The width and polynomial determine which positions cancel. The generator
+uses the same rules for catalogue models and custom parameters. It checks
+a small set of precomputed identities first, including the one above.</p>
+<ul>
+<li><strong>Periodic.</strong> If advancing by a fixed number of bytes repeats
+the same contribution, XOR corresponding bytes from consecutive stripes.
+For CRC-8/SMBUS the spacing is 127 bytes.</li>
+<li><strong>Sparse.</strong> Look for a multiple with few terms spaced in
+32-byte units. Each position then holds a whole AVX2 vector.
+CRC-16/ARC folds a block into three later blocks.</li>
+<li><strong>Mixed.</strong> Allow individual byte offsets. Group powers by
+their remainders and look for equal sums. Two triples with the same sum
+give a relation with at most six terms, since equal terms cancel.
+For wider CRCs, the search can combine four pairs or four triples.
+When combining four groups it favours fewer XORs, then a shorter span.</li>
+</ul>
+<p>For a width of <em>w</em> bits the generator can test the sum after multiplying
+by x<sup>w</sup>, the factor applied to the message in the CRC calculation.
+This matters when P itself is divisible by x. The search has a fixed budget.
+If it finds no suitable fold, the generated code uses <code>clmul</code> and
+its fallbacks. The search runs only during generation.</p>
+
+<h3>Keeping two parts of the CPU busy</h3>
+<p>For CRC-32/ISO-HDLC, the generated loop splits the input into two streams.
+It advances the first with carry-less multiplication and folds the second
+with vector XORs. The CPU can work on both at once.</p>
+<figure>
+<div class="strip">
+<span style="flex:3">CLMUL<br>480 bytes</span>
+<span style="flex:2">XOR<br>320 bytes</span>
+</div>
+<figcaption class="hint">One 800-byte group of work in the main loop.
+Each stream reads its own contiguous part of the input.</figcaption>
+</figure>
+<p>Each of five steps advances six 16-byte CLMUL lanes and two 32-byte XOR
+vectors. A 640-byte circular buffer holds two copies of the XOR history
+so loads can cross the wrap point. The input stays untouched.
+At the end, the code advances the first result to its correct position
+and combines the streams. By processing spare 96-byte strides in the first
+stream, it can include the final 0–95 bytes in the same
+<code>clmul</code> reduction.</p>
+
+<h3 id="payoff">When does it pay off?</h3>
+<p>Setting up the history and combining the streams takes time. For CRC-32/ISO-HDLC
+on x86-64 with AVX2, SSSE3 and PCLMULQDQ, the generated code starts
+folding at 4096 bytes <strong>per call</strong>.
+A single 64 KiB update qualifies. Sixty-four 1 KiB updates use
+<code>clmul</code> throughout, even though they produce the same CRC.</p>
+<p><strong>CRC-8/SMBUS</strong> has a simpler fold. Bytes 127 positions apart
+contribute equally, so the loop can XOR entire stripes together and leave
+only a short final reduction for <code>clmul</code>. Folding starts at 1 KiB.
+Compare the two CRCs at 16 KiB to see the effect of the polynomial.</p>
+<figure id="fold-example" hidden>
+<div class="bench">
+<table>
+<thead><tr><th scope="col">Bytes/call</th><th scope="col">clmul</th>
+<th scope="col">xor-fold</th><th scope="col">Speedup</th></tr></thead>
+</table>
+</div>
+<figcaption class="hint"></figcaption>
+</figure>
+<p>The threshold selects a code path. The size where that path first wins
+depends on the processor, compiler and input alignment.
+<a href="#performance">Explore the measurements</a> or
+<a href="#generate">try your own polynomial</a> in the generator.</p>
+
+<details>
+<summary>Reproduce the example</summary>
+<p>From the repository root, build the generator, generate C and run the self-test.
+For the accelerated path use x86-64 with AVX2, SSSE3 and PCLMULQDQ.</p>
+<pre><code>make
+mkdir -p example
+./universal_crc -m CRC-32/ISO-HDLC -a xor-fold --test -o example
+cc -std=c99 -O2 example/crc.c example/crc_test.c -o example/check
+./example/check
+test/bench.py --models CRC-32/ISO-HDLC CRC-8/SMBUS --algorithms clmul xor-fold \
+    --sizes 1500 4096 16384 65536</code></pre>
+<p>Look for the threshold in <code>crc.h</code> and the powers of x<sup>8</sup>
+in <code>crc.c</code>. Add <code>--language=rust</code> to the generator
+command to see both in <code>crc.rs</code>.</p>
+</details>
+
+<h3>Related work</h3>
+<p>For interleaved CRCs see Andrew Kadatch and Bob Jenkins,
+<em>Everything we know about CRC but afraid to forget</em> (2010).
+For carry-less multiplication see Vinodh Gopal et al.,
+<em>Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction</em>
+(Intel, 2009).</p>
+<p>R. J. Glaise described <a href="https://doi.org/10.1147/rd.416.0705">two-step CRC
+reduction</a> using an intermediate multiple. Sam Russell’s
+<a href="https://arxiv.org/abs/2412.16398">Chorba</a> explores sparse multiples
+for CRC-32. Its five-term example uses the reciprocal convention, so its
+inner exponents are the forward distances in our diagram.
+The mixed loop here combines this idea with carry-less multiplication.</p>
+<p><a href="#how">Back to the overview</a> ·
+<a href="#generate">Return to the generator</a></p>
 </section>
 
 <footer>
-<a href="universal_crc.c?v=@ASSETS@" download>Download generator</a>
+<a href="universal_crc.c?v=@ASSETS@" download>Download generator source</a>
 <details id="license">
 <summary>License</summary>
 <p>The generator is licensed under the GNU General Public License, version 3.
 You may use, copy, modify and distribute the generated code for any purpose without
 conditions, including in closed-source and commercial products.</p>
 </details>
+<a href="#xor-fold">How XOR folding works</a>
 <a id="contact" href="mailto:danjel@mcgougan.se">Contact</a>
 <a href="https://github.com/dmcgougan/universal_crc">GitHub</a>
 <small>universal_crc @VERSION@ · Copyright © 2011–2026 Danjel McGougan</small>

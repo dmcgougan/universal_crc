@@ -18,6 +18,9 @@
  *   Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
  *   Instruction, by Vinodh Gopal et al. (Intel, 2009): the clmul algorithm
  *
+ *   Two-stage CRC reduction by R. J. Glaise (1997) and sparse multiples
+ *   in Chorba by Sam Russell (2024): the xor-fold algorithm
+ *
  * The built-in models come from the Catalogue of parametrised CRC
  * algorithms by Greg Cook (https://reveng.sourceforge.io/crc-catalogue/),
  * all those up to 64 bits.
@@ -51,7 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VERSION "2.2"
+#define VERSION "2.3"
 #define AUTHOR "Danjel McGougan"
 #define CONTACT AUTHOR " <danjel@mcgougan.se>"
 
@@ -351,7 +354,8 @@ enum algo {
     ALGO_BYTE,
     ALGO_WORD,
     ALGO_INTERLEAVED,
-    ALGO_CLMUL
+    ALGO_CLMUL,
+    ALGO_XOR_FOLD
 };
 
 static const struct {
@@ -368,12 +372,26 @@ static const struct {
       "64 bits at a time, several CRCs at once, 4096-entry table" },
     { "clmul", ALGO_CLMUL,
       "carry-less multiplication on x86-64 and ARM64, else interleaved" },
+    { "xor-fold", ALGO_XOR_FOLD,
+      "AVX2 XOR folding for selected polynomials, else clmul" },
 };
 
 #define ALGORITHM_COUNT (sizeof(algorithms) / sizeof(algorithms[0]))
 
 /* CRCs calculated at once by the interleaved algorithm, unless --interleave */
 #define DEFAULT_INTERLEAVE 4
+
+enum fold_kind { FOLD_NONE, FOLD_PERIOD, FOLD_SPARSE, FOLD_MIXED };
+
+struct fold_plan {
+    enum fold_kind kind;
+    unsigned int cutoff;    /* bytes */
+    unsigned int period;    /* bytes, after scaling to at least four vectors */
+    unsigned int count;     /* number of exponents including 0 */
+    unsigned int taps[12];  /* descending, in 32-byte blocks for sparse, bytes for mixed */
+    unsigned int lanes;     /* CLMUL lanes for mixed */
+    unsigned int vectors;   /* XOR vectors per step for mixed */
+};
 
 struct gen {
     struct model m;
@@ -390,11 +408,17 @@ struct gen {
     bool narrow;                /* expressions need a cast back to crc_type */
     reg_t tmask;                /* mask of tbits bits */
     unsigned int interleave;    /* CRCs calculated at once by interleaved */
+    struct fold_plan fold;
     bool test;
     bool rust;
     bool stdout_mode;           /* all files concatenated on stdout */
     const char *command;        /* canonical command line */
 };
+
+static bool uses_clmul(const struct gen *g)
+{
+    return g->algo == ALGO_CLMUL || g->algo == ALGO_XOR_FOLD;
+}
 
 /*
  * How the generated code holds the CRC register
@@ -699,6 +723,7 @@ static struct table_layout table_layout(const struct gen *g)
     case ALGO_BYTE: return byte;
     case ALGO_WORD: return word;
     case ALGO_INTERLEAVED: return interleaved;
+    case ALGO_XOR_FOLD:
     case ALGO_CLMUL: return interleaved;
     }
     return none;
@@ -767,7 +792,7 @@ static void emit_table_parts(const struct gen *g, unsigned int first, unsigned i
 
     if (g->rust) {
         emit("#[rustfmt::skip]\n"
-             "static TABLE: [${type}; %u] = [\n", count * entries);
+             "static %s: [${type}; %u] = [\n", first == 1 ? "WORDS" : "TABLE", count * entries);
     } else {
         emit("const ${table_type} ${table}[%u] = {\n", table_size(g));
     }
@@ -824,7 +849,7 @@ static void emit_next_body(const struct gen *g)
             e = str("(crc & %s) ? %s ^ %s : %s", rconst(g, (reg_t)1 << (t - 1)), shl,
                     rconst(g, m->poly << g->shift), shl);
         }
-        emit("crc = %s;\n", cast(g, e));
+        emit(    "crc = %s;\n", cast(g, e));
         emit("}\n");
         emit("return crc;\n");
         break;
@@ -858,6 +883,7 @@ static void emit_next_body(const struct gen *g)
     case ALGO_BYTE:
     case ALGO_WORD:
     case ALGO_INTERLEAVED:
+    case ALGO_XOR_FOLD:
     case ALGO_CLMUL:
         /* 256-entry table, or the first 256 entries of a larger table */
         if (t == 8) {
@@ -876,10 +902,10 @@ static void emit_next_body(const struct gen *g)
 static void emit_next4_bytes(void)
 {
     emit("return (${type})(\n"
-         "\t${table}[0x300 + (crc ^ p[0])] ^\n"
-         "\t${table}[0x200 + p[1]] ^\n"
-         "\t${table}[0x100 + p[2]] ^\n"
-         "\t${table}[p[3]]);\n");
+             "\t${table}[0x300 + (crc ^ p[0])] ^\n"
+             "\t${table}[0x200 + p[1]] ^\n"
+             "\t${table}[0x100 + p[2]] ^\n"
+             "\t${table}[p[3]]);\n");
 }
 
 /*
@@ -1047,22 +1073,22 @@ static void emit_interleaved_loop(const struct gen *g)
                  "/* All groups but the last */\n"
                  "while (len >= %u) {\n", 2 * group, n, group, others, 2 * group);
         for (j = 0; j < n; j++) {
-            emit(        "c%u = ${name}_word_skip(c%u ^ ${name}_load64(${NAME}_ALIGNED8(p%s)));\n",
-                         j, j, j ? str(" + %u", 8 * j) : "");
-        }
-        emit(            "p += %u;\n"
-                         "len -= %u;\n"
-                     "}\n\n"
-                     "/* The last group: one CRC again, adding each interleaved CRC before its word */\n"
-                     "c = ${name}_word(c0 ^ ${name}_load64(${NAME}_ALIGNED8(p)));\n",
-                     group, group);
-        for (j = 1; j < n; j++) {
-            emit(    "c = ${name}_word(c ^ c%u ^ ${name}_load64(${NAME}_ALIGNED8(p + %u)));\n",
-                     j, 8 * j);
+            emit(    "c%u = ${name}_word_skip(c%u ^ ${name}_load64(${NAME}_ALIGNED8(p%s)));\n",
+                     j, j, j ? str(" + %u", 8 * j) : "");
         }
         emit(        "p += %u;\n"
                      "len -= %u;\n"
-                 "}\n", group, group);
+                 "}\n\n"
+                 "/* The last group: one CRC again, adding each interleaved CRC before its word */\n"
+                 "c = ${name}_word(c0 ^ ${name}_load64(${NAME}_ALIGNED8(p)));\n",
+                 group, group);
+        for (j = 1; j < n; j++) {
+            emit("c = ${name}_word(c ^ c%u ^ ${name}_load64(${NAME}_ALIGNED8(p + %u)));\n",
+                 j, 8 * j);
+        }
+        emit(    "p += %u;\n"
+                 "len -= %u;\n"
+             "}\n", group, group);
     }
 
     emit("/* Whole words */\n"
@@ -1080,9 +1106,9 @@ static void emit_interleaved_loop(const struct gen *g)
  * Instruction" (Intel, 2009). The message is a polynomial; a 128-bit block of
  * it, multiplied by x^d mod P, moves forward over the d bits that follow it,
  * without changing the CRC. Four blocks are moved forward at a time, then
- * combined. The 128 bits left are added by table, with ${name}_word(). Data
- * too short for this, and CPUs without the instructions, use the interleaved
- * code, which also adds the bytes after the last whole block.
+ * combined. Fold any trailing bytes into the last block and reduce it
+ * modulo the CRC polynomial. Short inputs use the byte table. CPUs without
+ * the instructions use the interleaved code for longer inputs.
  */
 
 /* 16-byte blocks moved forward at a time */
@@ -1090,19 +1116,350 @@ static void emit_interleaved_loop(const struct gen *g)
 #define CLMUL_BLOCKS 4
 #endif
 
-/* The shortest data worth carry-less multiplication */
-#ifndef CLMUL_CUTOFF
-#define CLMUL_CUTOFF (16 * CLMUL_BLOCKS)
-#endif
-
-#if CLMUL_BLOCKS < 1 || CLMUL_CUTOFF < 16 * CLMUL_BLOCKS
-#error "name_clmul() needs CLMUL_BLOCKS blocks of 16 bytes at least"
+#if CLMUL_BLOCKS < 1
+#error "CLMUL_BLOCKS must be positive"
 #endif
 
 /* x^n mod P, in normal form */
 static reg_t xpow_mod(const struct model *m, unsigned int n)
 {
     return feed_bits(m, 1, 0, n);
+}
+
+/*
+ * An XOR fold subtracts shifted copies of a sparse polynomial Q. For a
+ * block size of b bits and generator polynomial P of degree w, require
+ * x^w Q(x^b) = 0 mod P. The CRC already appends w zero bits, so this also
+ * handles factors of x in P. Evaluating at the actual block size accounts
+ * for repeated factors without factoring P.
+ */
+
+/* Choose k more positive exponents below limit. The constant term is fixed. */
+static bool fold_terms(const reg_t powers[], unsigned int *taps,
+                       unsigned int k, unsigned int limit, reg_t residue)
+{
+    for (unsigned int i = k; i < limit; i++) {
+        taps[0] = i;
+        reg_t r = residue ^ powers[i];
+        if (k == 1 ? !r : fold_terms(powers, taps + 1, k - 1, i, r)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Try up to six terms spanning at most 32 AVX2 vectors. For each term
+ * count find the shortest span. Charge eight vectors per extra term to
+ * balance the number of XORs against the cost of finishing a longer state.
+ */
+static struct fold_plan sparse_fold(const struct model *m)
+{
+    struct fold_plan best = { 0 };
+    unsigned int score = 32 + 8 * 6 + 1;
+    reg_t powers[33];
+
+    powers[0] = m->poly;    /* x^w mod P */
+    for (unsigned int i = 1; i <= 32; i++) {
+        powers[i] = feed_bits(m, powers[i - 1], 0, 256);
+    }
+    for (unsigned int count = 3; count <= 6; count++) {
+        struct fold_plan plan = { .kind = FOLD_SPARSE, .cutoff = 4096, .count = count };
+        for (unsigned int d = count - 1; d <= 32 && d + 8 * count < score; d++) {
+            if (fold_terms(powers, plan.taps + 1, count - 2, d, powers[0] ^ powers[d])) {
+                plan.taps[0] = d;
+                score = d + 8 * count;
+                best = plan;
+                break;
+            }
+        }
+    }
+    if (m->width == 16 && (m->poly == 0x1021 || m->poly == 0x8005)) {
+        best.cutoff = 640;
+    }
+    return best;
+}
+
+/*
+ * Look for a sum of six, eight or twelve byte-spaced powers equal to zero.
+ * Two triples with equal residues give a six-term multiple. For wider
+ * CRCs, use a four-list birthday search over pairs or triples.
+ * Partition triples by their residue. Fix the low bits for the whole
+ * round and bucket by the next 14 bits. Keep the remaining bits for
+ * exact comparisons. The caps trade search coverage for bounded work.
+ */
+#define FOLD_BUCKETS 16384
+#define FOLD_SLOTS (UINT32_C(1) << 19)
+
+struct fold_search {
+    reg_t powers[2048];
+    unsigned int head[8192], next[2048];
+    unsigned int count[FOLD_BUCKETS];
+    reg_t high[FOLD_BUCKETS][16];
+    uint16_t terms[FOLD_BUCKETS][16][3];
+    uint32_t slots[FOLD_SLOTS];
+};
+
+/*
+ * Cancel matching terms, then remove the common power of x. The residues
+ * include x^width, so factors of x in the generator are already covered.
+ */
+static bool mixed_terms(struct fold_plan *plan, const uint16_t *groups[], unsigned int n)
+{
+    unsigned int t[12];
+    unsigned int count = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        for (unsigned int j = 0; j < 3; j++) {
+            unsigned int v = groups[i][j], k = 0;
+            while (k < count && t[k] > v) k++;
+            if (k < count && t[k] == v) {
+                count--;
+                for (; k < count; k++) t[k] = t[k + 1];
+            } else {
+                for (unsigned int p = count; p > k; p--) t[p] = t[p - 1];
+                t[k] = v;
+                count++;
+            }
+        }
+    }
+    /* Keep feedback loads away from recent stores in the XOR loop. */
+    if (count < 4 || t[0] - t[1] < (count <= 6 ? 96 : 192) ||
+        t[count - 2] - t[count - 1] < 8) {
+        return false;
+    }
+    unsigned int shift = t[count - 1];
+    for (unsigned int i = 0; i < count; i++) t[i] -= shift;
+    /*
+     * Prefer fewer XORs, then a smaller ring and a shorter final drain.
+     * Keep the first match on ties.
+     */
+    if (!plan->count || count < plan->count ||
+        (count == plan->count && t[0] < plan->taps[0])) {
+        memcpy(plan->taps, t, count * sizeof(*t));
+        plan->count = count;
+    }
+    return true;
+}
+
+static bool mixed_round(struct fold_search *s, struct fold_plan *plan, unsigned int n,
+                        unsigned int bits, unsigned int a, unsigned int b)
+{
+    unsigned int mask = (1u << bits) - 1;
+    unsigned int attempts = 4096;    /* includes matches that cancel completely */
+    uint32_t triples = 0;
+
+    /*
+     * Insert powers below j, visiting each i > j > k at most once.
+     * In the four-pair round fix k at zero. Its four copies cancel,
+     * so we can use the same storage and join for pairs and triples.
+     */
+    memset(s->count, 0, sizeof(s->count));
+    memset(s->head, 0, sizeof(s->head));
+    for (unsigned int j = 1; j < n; j++) {
+        if (j == 1 || bits != 4) {
+            unsigned int index = (unsigned int)s->powers[j - 1] & mask;
+            s->next[j - 1] = s->head[index];
+            s->head[index] = j;    /* one-based */
+        }
+        for (unsigned int i = j + 1; i < n; i++) {
+            reg_t pair = s->powers[i] ^ s->powers[j];
+            for (unsigned int p = s->head[(pair ^ a) & mask]; p; p = s->next[p - 1]) {
+                if (++triples > 200000) goto join;
+                reg_t r = (pair ^ s->powers[p - 1]) >> bits;
+                unsigned int h = r & (FOLD_BUCKETS - 1);
+                unsigned int pos = s->count[h];
+                if (pos == 16) continue;
+                uint16_t *t = s->terms[h][pos];
+                t[0] = (uint16_t)i;
+                t[1] = (uint16_t)j;
+                t[2] = (uint16_t)(p - 1);
+                s->high[h][pos] = r >> 14;
+                s->count[h]++;
+                if (!b) {
+                    for (unsigned int k = 0; k < pos; k++) {
+                        if (s->high[h][k] == s->high[h][pos]) {
+                            const uint16_t *groups[] = { t, s->terms[h][k] };
+                            if (mixed_terms(plan, groups, 2)) return true;
+                            if (!--attempts) return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+join:
+    if (!b) return false;
+
+    /*
+     * Pair triples whose buckets differ by the same odd b. Only the
+     * high bits of the two XORs need to match. A slot holds a 10-bit
+     * fingerprint, the even bucket and two four-bit positions. Check
+     * the full value on a hit. Replacement may discard valid solutions.
+     */
+    memset(s->slots, 0, sizeof(s->slots));
+    for (unsigned int h = 0; h < FOLD_BUCKETS; h += 2) {
+        for (unsigned int i = 0; i < s->count[h]; i++) {
+            for (unsigned int j = 0; j < s->count[h ^ b]; j++) {
+                reg_t z = s->high[h][i] ^ s->high[h ^ b][j];
+                uint32_t index = (uint32_t)((z * UINT64_C(0x9e3779b97f4a7c15)) >> 45);
+                uint32_t old = s->slots[index];
+                uint32_t tag = (uint32_t)(z & 1023) << 22;
+                s->slots[index] = tag | ((uint32_t)h << 8) | (i << 4) | j;
+                if (!old || (old >> 22) != (z & 1023)) continue;
+                unsigned int u = (old >> 8) & (FOLD_BUCKETS - 1);
+                unsigned int v = (old >> 4) & 15, w = old & 15;
+                if ((s->high[u][v] ^ s->high[u ^ b][w]) != z) continue;
+                const uint16_t *groups[] = { s->terms[h][i], s->terms[h ^ b][j],
+                                             s->terms[u][v], s->terms[u ^ b][w] };
+                mixed_terms(plan, groups, 4);
+                if (!--attempts) return plan->count != 0;
+            }
+        }
+    }
+    return plan->count != 0;
+}
+
+static struct fold_plan mixed_fold(const struct model *m)
+{
+    struct fold_plan plan = { 0 };
+    struct fold_search *s = malloc(sizeof(*s));
+    if (!s) fail("out of memory");
+    unsigned int width = m->width;
+    for (reg_t p = m->poly; !(p & 1); p >>= 1) width--;
+    reg_t r = m->poly;
+    for (unsigned int i = 0; i < 2048; i++) {
+        /* Mix high bits into the bucket index without changing XOR relations. */
+        s->powers[i] = r ^ (r >> 17) ^ (r >> 37) ^ (r >> 51);
+        r = feed_bits(m, r, 0, 8);
+    }
+    /*
+     * Try two triples at small effective widths, then four pairs up to
+     * 52 bits, then four triples. Bound the work by ranking only the
+     * matches within the first successful four-list round.
+     * Vary the low bits a and the odd bucket difference b in a fixed
+     * order so the result depends only on the model, never elapsed time.
+     */
+    for (unsigned int round = 0; round < 8; round++) {
+        unsigned int a = (1731 + 2417 * round) & 8191;
+        unsigned int b = (5377u + 6178u * round) & (FOLD_BUCKETS - 1);
+        if ((width <= 34 && mixed_round(s, &plan, 512, 8, a & 255, 0)) ||
+            (width <= 42 && mixed_round(s, &plan, 1024, 10, a & 1023, 0)) ||
+            (width <= 52 && mixed_round(s, &plan, 2048, 4, a & 15, b)) ||
+            mixed_round(s, &plan, 2048, 13, a, b)) {
+            /* More taps leave room for more independent CLMUL lanes. */
+            plan.kind = FOLD_MIXED;
+            plan.vectors = plan.count <= 6 ? 2 : 1;
+            plan.lanes = (m->refin ? 6u : 4u) + (plan.count > 8);
+            plan.cutoff = plan.count <= 6 && plan.taps[0] <= 1024 ? 16384 : 61440;
+            break;
+        }
+    }
+    free(s);
+    return plan;
+}
+
+static struct fold_plan select_fold(const struct model *m)
+{
+    struct fold_plan plan = { 0 };
+
+    /*
+     * Precomputed folds beyond the search limits. For the dense CRCs,
+     * byte-spaced taps let the XOR loop run in parallel with CLMUL.
+     */
+    if (m->width == 24 && m->poly == 0x864cfb) {
+        plan = (struct fold_plan){
+            FOLD_SPARSE, 8192, 0, 8, { 33, 28, 19, 14, 12, 4, 3, 0 }, 0, 0
+        };
+    } else if (m->width == 32 && m->poly == 0xaf) {
+        plan = (struct fold_plan){
+            FOLD_SPARSE, 8192, 0, 7, { 32, 7, 5, 3, 2, 1, 0 }, 0, 0
+        };
+    } else if (m->width == 32 && m->poly == 0x04c11db7) {
+        plan = (struct fold_plan){
+            FOLD_MIXED, 4096, 0, 5, { 300, 155, 117, 89, 0 }, m->refin ? 6 : 4, 2
+        };
+    } else if (m->width == 64 && m->poly == UINT64_C(0x42f0e1eba9ea3693)) {
+        plan = (struct fold_plan){
+            FOLD_MIXED, 16384, 0, 8, { 1403, 1286, 1251, 1162, 1008, 509, 153, 0 },
+            m->refin ? 6 : 4, 1
+        };
+    } else if (m->width == 64 && m->poly == UINT64_C(0xad93d23594c93659)) {
+        plan = (struct fold_plan){
+            FOLD_MIXED, 32768, 0, 10, { 1973, 1567, 1548, 1479, 1350, 1218, 935, 625, 135, 0 },
+            m->refin ? 7 : 5, 1
+        };
+    }
+    if (plan.kind != FOLD_NONE) {
+        unsigned int bits = plan.kind == FOLD_MIXED ? 8 : 256;
+        reg_t r = 0;
+        for (unsigned int i = 0; i < plan.count; i++) {
+            r ^= xpow_mod(m, plan.taps[i] * bits);
+        }
+        if (r) {
+            fail("internal error: invalid XOR folding polynomial");
+        }
+        return plan;
+    }
+
+    /* A short byte period permits a simple striped XOR accumulator. */
+    if (!m->poly) {
+        return plan;
+    }
+    reg_t r = m->poly;
+    for (unsigned int i = 1; i <= 512; i++) {
+        r = feed_bits(m, r, 0, 8);
+        if (r == m->poly) {
+            /*
+             * For short periods, fit the largest multiple into four
+             * vectors. This avoids loading a fifth vector for a few
+             * bytes. For longer periods, cover at least 127 bytes.
+             */
+            plan.kind = FOLD_PERIOD;
+            plan.period = i <= 16 ? 128 / i * i : (126 / i + 1) * i;
+            plan.cutoff = plan.period <= 256 ? 1024 : 2048;
+            return plan;
+        }
+    }
+    plan = sparse_fold(m);
+    if (plan.kind != FOLD_NONE) return plan;
+
+    plan = mixed_fold(m);
+    if (plan.kind == FOLD_MIXED) {
+        /* Verify at byte spacing using the original polynomial. */
+        reg_t check = 0;
+        for (unsigned int i = 0; i < plan.count; i++) {
+            check ^= feed_bits(m, m->poly, 0, 8 * plan.taps[i]);
+        }
+        if (check) fail("internal error: invalid mixed polynomial");
+    }
+    return plan;
+}
+
+/*
+ * For a normal CRC of at most eight bits we can fold in input byte order
+ * and reverse just the final block. In GF(2), (x^n mod P)^8 is congruent
+ * to x^(8n). The eighth power puts one coefficient in each byte, so a
+ * product shifts whole bytes without changing the order of bits in them.
+ *
+ * With the first byte in the low lane, coefficient i goes in byte 7-i.
+ * After reversing the product this advances a byte by i-7 positions.
+ * To advance by d bytes, use n=d+7 for the low lane and n=d-1 for the
+ * high lane, whose input starts eight bytes later.
+ */
+static bool clmul_reverse_last(const struct model *m)
+{
+    return !m->refin && m->width <= 8;
+}
+
+static reg_t clmul_byte_constant(const struct model *m, unsigned int n)
+{
+    reg_t r = xpow_mod(m, n);
+    reg_t k = 0;
+
+    for (unsigned int i = 0; i < 8; i++) {
+        k = (k << 8) | ((r >> i) & 1);
+    }
+    return k;
 }
 
 /*
@@ -1115,9 +1472,18 @@ static reg_t xpow_mod(const struct model *m, unsigned int n)
 static const char *clmul_constants(const struct gen *g, unsigned int distance)
 {
     const struct model *m = &g->m;
+    reg_t hi, lo;
 
-    reg_t hi = m->refin ? reflect(xpow_mod(m, distance - 1), 64) : xpow_mod(m, distance + 64);
-    reg_t lo = m->refin ? reflect(xpow_mod(m, distance + 63), 64) : xpow_mod(m, distance);
+    if (clmul_reverse_last(m)) {
+        hi = clmul_byte_constant(m, distance / 8 - 1);
+        lo = clmul_byte_constant(m, distance / 8 + 7);
+    } else if (m->refin) {
+        hi = reflect(xpow_mod(m, distance - 1), 64);
+        lo = reflect(xpow_mod(m, distance + 63), 64);
+    } else {
+        hi = xpow_mod(m, distance + 64);
+        lo = xpow_mod(m, distance);
+    }
 
     if (g->rust) {
         return str("0x%016" PRIx64 "%016" PRIx64, hi, lo);
@@ -1126,13 +1492,129 @@ static const char *clmul_constants(const struct gen *g, unsigned int distance)
 }
 
 /*
+ * Barrett reduction of a folded block A. Pad P to degree 64 so the
+ * remainder of A*x^64 has the same alignment as the running CRC.
+ * Divide x^192 by this modulus to get a 129-bit reciprocal. Bits 128
+ * through 191 of A times the reciprocal give the low 64 quotient bits,
+ * all we need to recover the remainder with one more multiplication.
+ * For a single 64-bit word the leading half of A is zero, leaving only
+ * one product with the reciprocal. The reflected layout puts the word
+ * in the high lane, the normal layout in the low lane.
+ */
+struct reduction {
+    reg_t hi, lo, poly;
+    bool top;
+};
+
+static struct reduction clmul_reduction(const struct model *m)
+{
+    reg_t p = m->poly << (64 - m->width);
+    reg_t rem = p, hi = 0, lo = 0;
+
+    /* The leading quotient bit is implicit. Divide for 128 more bits. */
+    for (unsigned int i = 0; i < 128; i++) {
+        reg_t bit = rem >> 63;
+        rem = (rem << 1) ^ (bit ? p : 0);
+        hi = (hi << 1) | (lo >> 63);
+        lo = (lo << 1) | bit;
+    }
+    if (m->refin) {
+        /* Reflect all 129 and 65 bits, including the leading ones. */
+        return (struct reduction){ (reflect(lo, 64) << 1) | (hi & 1),
+                                  (reflect(hi, 64) << 1) | 1,
+                                  (reflect(p, 64) << 1) | 1, (p & 1) != 0 };
+    }
+    return (struct reduction){ hi, lo, p, false };
+}
+
+static void emit_clmul_finish(const struct gen *g, bool arm)
+{
+    struct reduction r = clmul_reduction(&g->m);
+    bool ref = g->m.refin;
+
+    emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_tail(\n"
+             "\t${name}_v128 a, ${name}_v128 last, ${name}_v128 k, const uint8_t *head, const uint8_t *rest)\n"
+         "{\n");
+    if (arm) {
+        emit("uint8x16_t bytes = vreinterpretq_u8_u64(a);\n"
+             "uint8x16_t first = vqtbl1q_u8(bytes, vld1q_u8(head));\n"
+             "uint8x16_t end = vqtbx1q_u8(vreinterpretq_u8_u64(last), bytes, vld1q_u8(rest));\n\n"
+             "return veorq_u64(${name}_v128_advance(vreinterpretq_u64_u8(first), k),\n"
+             "                 vreinterpretq_u64_u8(end));\n");
+    } else {
+        emit("__m128i first = _mm_shuffle_epi8(a, _mm_loadu_si128((const void *)head));\n"
+             "__m128i mask = _mm_loadu_si128((const void *)rest);\n"
+             "__m128i end = _mm_shuffle_epi8(a, mask);\n\n"
+             "end = _mm_or_si128(end, _mm_and_si128(last, _mm_cmpgt_epi8(_mm_setzero_si128(), mask)));\n"
+             "return _mm_xor_si128(${name}_v128_advance(first, k), end);\n");
+    }
+    emit("}\n\n"
+         "/* Barrett reduction. A single word needs only one reciprocal product. */\n"
+         "${NAME}_CLMUL_TARGET static inline uint64_t ${name}_reduce(${name}_v128 a, int single_word)\n"
+         "{\n");
+    if (arm) {
+        emit("uint64_t lo = vgetq_lane_u64(a, 0), hi = vgetq_lane_u64(a, 1);\n"
+             "const uint64_t inv_lo = %s, inv_hi = %s;\n", hex(r.lo, 16), hex(r.hi, 16));
+        if (ref) {
+            emit("uint64_t q = (uint64_t)vmull_p64(hi, inv_lo);\n\n"
+                 "if (!single_word) {\n"
+                     "q ^= (uint64_t)vmull_p64(lo, inv_hi) ^ (uint64_t)(vmull_p64(lo, inv_lo) >> 64);\n"
+                 "}\n"
+                 "return (uint64_t)(vmull_p64(q, %s) >> 64)%s;\n", hex(r.poly, 16), r.top ? " ^ q" : "");
+        } else {
+            emit("poly128_t cross = vmull_p64(lo, inv_hi);\n"
+                 "uint64_t q = lo;\n\n"
+                 "if (!single_word) {\n"
+                     "cross ^= vmull_p64(hi, inv_lo);\n"
+                     "q ^= (uint64_t)vmull_p64(hi, inv_hi);\n"
+                 "}\n"
+                 "q ^= (uint64_t)(cross >> 64);\n"
+                 "return (uint64_t)vmull_p64(q, %s);\n", hex(r.poly, 16));
+        }
+    } else {
+        emit("const __m128i inv = ${name}_v128_make(%s, %s);\n"
+             "const __m128i mod = ${name}_v128_make(0, %s);\n",
+             hex(r.hi, 16), hex(r.lo, 16), hex(r.poly, 16));
+        if (ref) {
+            emit("__m128i q = _mm_clmulepi64_si128(a, inv, 0x01);\n\n"
+                 "if (!single_word) {\n"
+                     "__m128i low = _mm_clmulepi64_si128(a, inv, 0x00);\n"
+                     "q = _mm_xor_si128(q, _mm_clmulepi64_si128(a, inv, 0x10));\n"
+                     "q = _mm_xor_si128(q, _mm_srli_si128(low, 8));\n"
+                 "}\n"
+                 "__m128i out = _mm_srli_si128(_mm_clmulepi64_si128(q, mod, 0), 8);\n");
+            if (r.top) emit("out = _mm_xor_si128(out, q);\n");
+        } else {
+            emit("__m128i cross = _mm_clmulepi64_si128(a, inv, 0x10);\n"
+                 "__m128i q = a;\n\n"
+                 "if (!single_word) {\n"
+                     "cross = _mm_xor_si128(cross, _mm_clmulepi64_si128(a, inv, 0x01));\n"
+                     "q = _mm_xor_si128(q, _mm_clmulepi64_si128(a, inv, 0x11));\n"
+                 "}\n"
+                 "q = _mm_xor_si128(q, _mm_srli_si128(cross, 8));\n"
+                 "__m128i out = _mm_clmulepi64_si128(q, mod, 0);\n");
+        }
+        emit("\nreturn (uint64_t)_mm_cvtsi128_si64(out);\n");
+    }
+    emit("}\n\n");
+}
+
+static void emit_clmul_load(const struct gen *g, const char *load)
+{
+    bool reverse = !g->m.refin && !clmul_reverse_last(&g->m);
+
+    emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
+         "{\n"
+             "return %s;\n"
+         "}\n\n", reverse ? str("${name}_v128_reverse(%s)", load) : load);
+}
+
+/*
  * The helpers that differ between CPUs, on 128-bit blocks. Without refin, a
- * block is read with its first byte as the most significant.
+ * block has its first byte most significant at reduction time.
  */
 static void emit_clmul_helpers(const struct gen *g)
 {
-    bool reverse = !g->m.refin;
-
     emit("/*\n"
          " * Carry-less multiplication where the CPU has it: PCLMULQDQ on x86-64 with\n"
          " * GCC or Clang, checked when the program runs; PMULL on 64-bit ARM when the\n"
@@ -1156,30 +1638,14 @@ static void emit_clmul_helpers(const struct gen *g)
          "{\n"
              "return _mm_set_epi64x((long long)hi, (long long)lo);\n"
          "}\n\n");
-    if (reverse) {
+    if (!g->m.refin) {
         emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_reverse(${name}_v128 v)\n"
              "{\n"
                  "return _mm_shuffle_epi8(v, _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7,\n"
                  "                                        8, 9, 10, 11, 12, 13, 14, 15));\n"
-             "}\n\n"
-             "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
-             "{\n"
-                 "return ${name}_v128_reverse(_mm_loadu_si128((const void *)p));\n"
-             "}\n\n"
-             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
-             "{\n"
-                 "_mm_storeu_si128((void *)p, ${name}_v128_reverse(v));\n"
-             "}\n\n");
-    } else {
-        emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
-             "{\n"
-                 "return _mm_loadu_si128((const void *)p);\n"
-             "}\n\n"
-             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
-             "{\n"
-                 "_mm_storeu_si128((void *)p, v);\n"
              "}\n\n");
     }
+    emit_clmul_load(g, "_mm_loadu_si128((const void *)p)");
     emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_xor(${name}_v128 a, ${name}_v128 b)\n"
          "{\n"
              "return _mm_xor_si128(a, b);\n"
@@ -1191,8 +1657,23 @@ static void emit_clmul_helpers(const struct gen *g)
              "                     _mm_clmulepi64_si128(a, k, 0x11));\n"
          "}\n\n");
 
-    emit("#elif defined(__aarch64__) && defined(__AARCH64EL__) && !defined(${NAME}_NO_CLMUL) && \\\n"
-         "\t(defined(__ARM_FEATURE_AES) || (defined(__clang__) && __clang_major__ >= 19))\n"
+    emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_fold(\n"
+             "\t${name}_v128 a, ${name}_v128 k, ${name}_v128 data)\n"
+         "{\n"
+             "__m128i lo = _mm_clmulepi64_si128(a, k, 0x00);\n"
+             "__m128i hi = _mm_clmulepi64_si128(a, k, 0x11);\n"
+             "__m128i sum = _mm_xor_si128(hi, data);\n\n"
+             "/* Let the first XOR run as soon as one product is ready. */\n"
+             "#ifdef __has_builtin\n"
+             "#if __has_builtin(__builtin_assoc_barrier)\n"
+             "sum = __builtin_assoc_barrier(sum);\n"
+             "#endif\n"
+             "#endif\n"
+             "return _mm_xor_si128(sum, lo);\n"
+         "}\n\n");
+    emit_clmul_finish(g, false);
+    emit("#elif defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON) && \\\n"
+             "\t!defined(${NAME}_NO_CLMUL) && (defined(__ARM_FEATURE_AES) || (defined(__clang__) && __clang_major__ >= 19))\n"
          "#define ${NAME}_CLMUL 1\n"
          "#include <arm_neon.h>\n\n"
          "typedef uint64x2_t ${name}_v128;\n\n"
@@ -1215,30 +1696,14 @@ static void emit_clmul_helpers(const struct gen *g)
          "{\n"
              "return vcombine_u64(vcreate_u64(lo), vcreate_u64(hi));\n"
          "}\n\n");
-    if (reverse) {
+    if (!g->m.refin) {
         emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_reverse(${name}_v128 v)\n"
              "{\n"
                  "uint64x2_t r = vreinterpretq_u64_u8(vrev64q_u8(vreinterpretq_u8_u64(v)));\n\n"
                  "return vextq_u64(r, r, 1);\n"
-             "}\n\n"
-             "${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
-             "{\n"
-                 "return ${name}_v128_reverse(vreinterpretq_u64_u8(vld1q_u8(p)));\n"
-             "}\n\n"
-             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
-             "{\n"
-                 "vst1q_u8(p, vreinterpretq_u8_u64(${name}_v128_reverse(v)));\n"
-             "}\n\n");
-    } else {
-        emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_load(const uint8_t *p)\n"
-             "{\n"
-                 "return vreinterpretq_u64_u8(vld1q_u8(p));\n"
-             "}\n\n"
-             "${NAME}_CLMUL_TARGET static inline void ${name}_v128_store(uint8_t *p, ${name}_v128 v)\n"
-             "{\n"
-                 "vst1q_u8(p, vreinterpretq_u8_u64(v));\n"
              "}\n\n");
     }
+    emit_clmul_load(g, "vreinterpretq_u64_u8(vld1q_u8(p))");
     emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_xor(${name}_v128 a, ${name}_v128 b)\n"
          "{\n"
              "return veorq_u64(a, b);\n"
@@ -1251,8 +1716,108 @@ static void emit_clmul_helpers(const struct gen *g)
              "poly128_t lo = vmull_p64(vgetq_lane_p64(pa, 0), vgetq_lane_p64(pk, 0));\n"
              "poly128_t hi = vmull_high_p64(pa, pk);\n\n"
              "return veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi));\n"
-         "}\n\n"
-         "#endif\n\n");
+         "}\n\n");
+    emit("${NAME}_CLMUL_TARGET static inline ${name}_v128 ${name}_v128_fold(\n"
+             "\t${name}_v128 a, ${name}_v128 k, ${name}_v128 data)\n"
+         "{\n"
+             "return veorq_u64(${name}_v128_advance(a, k), data);\n"
+         "}\n\n");
+    emit_clmul_finish(g, true);
+    emit("#endif\n\n");
+}
+
+/* The loop advances a whole group. The merge needs each shorter distance. */
+static void emit_clmul_constants(const struct gen *g)
+{
+    for (unsigned int i = 1; i <= CLMUL_BLOCKS; i++) {
+        unsigned int bits = 128 * i;
+        emit(g->rust ? "const K%u: u128 = %s;\n" : "const ${name}_v128 k%u = %s;\n",
+             bits, clmul_constants(g, bits));
+    }
+}
+
+/*
+ * Each remaining block is one group ahead of the oldest lane. Fold it
+ * there and rotate so the merge still sees the lanes in message order.
+ * A partial group visits each lane at most once. Explicit assignments
+ * let rustc keep the lanes in registers where rotate_left can spill them.
+ */
+static void emit_clmul_remainder(const struct gen *g)
+{
+    unsigned int b = CLMUL_BLOCKS;
+
+    if (b == 1) return;
+    emit(g->rust ? "// Fold each remaining block into the oldest lane.\n" :
+                   "/* Fold each remaining block into the oldest lane. */\n");
+    for (unsigned int i = 0; i + 1 < b; i++) {
+        unsigned int offset = 16 * i;
+        if (g->rust) {
+            emit("if tail.len() >= %u {\n"
+                     "let next = advance(lanes[0], K%u) ^ block(&tail[%u..%u]);\n",
+                 offset + 16, 128 * b, offset, offset + 16);
+        } else {
+            emit("if (n >= %u) {\n"
+                     "${name}_v128 next = ${name}_v128_fold(a0, k%u, ${name}_v128_load(p%s));\n",
+                 offset + 16, 128 * b, offset ? str(" + %u", offset) : "");
+        }
+        for (unsigned int j = 0; j + 1 < b; j++) {
+            emit(g->rust ? "lanes[%u] = lanes[%u];\n" : "a%u = a%u;\n", j, j + 1);
+        }
+        emit(g->rust ? "lanes[%u] = next;\n" : "a%u = next;\n", b - 1);
+        emit(    "}\n");
+    }
+    emit("\n");
+}
+
+/*
+ * Distribute the serial fold over XOR. Each lane advances by the number of
+ * blocks after it, so none of the products depends on another product.
+ */
+static void emit_clmul_merge(const struct gen *g)
+{
+    unsigned int b = CLMUL_BLOCKS;
+
+    if (b == 1) return;
+    emit(g->rust ? "// Advance the lanes independently, then combine them.\n" :
+                   "/* Advance the lanes independently, then combine them. */\n");
+    for (unsigned int i = 0; i + 1 < b; i++) {
+        emit(g->rust ? "lanes[%u] = advance(lanes[%u], K%u);\n" :
+                       "a%u = ${name}_v128_advance(a%u, k%u);\n",
+             i, i, 128 * (b - i - 1));
+    }
+    /* Pairwise XOR also handles a group with an odd number of lanes. */
+    for (unsigned int step = 1; step < b; step *= 2) {
+        for (unsigned int i = 0; i + step < b; i += 2 * step) {
+            if (g->rust) {
+                emit("lanes[%u] ^= lanes[%u];\n", i, i + step);
+            } else {
+                emit("a%u = ${name}_v128_xor(a%u, a%u);\n", i, i, i + step);
+            }
+        }
+    }
+}
+
+static void emit_load32(const struct gen *g)
+{
+    const struct model *m = &g->m;
+
+    emit("/*\n"
+         " * Read 4 bytes as a %s-endian value. Compilers turn this into a\n"
+         " * single load, plus a byte swap on %s-endian machines.\n"
+         " */\n", m->refin ? "little" : "big", m->refin ? "big" : "little");
+    if (m->refin) {
+        emit("static inline uint32_t ${name}_load32(const uint8_t *p)\n"
+             "{\n"
+                 "return (uint32_t)p[0] | (uint32_t)p[1] << 8 |\n"
+                 "       (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;\n"
+             "}\n\n");
+    } else {
+        emit("static inline uint32_t ${name}_load32(const uint8_t *p)\n"
+             "{\n"
+                 "return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |\n"
+                 "       (uint32_t)p[2] << 8 | (uint32_t)p[3];\n"
+             "}\n\n");
+    }
 }
 
 /* name_clmul(): the same for every CPU, on the helpers above */
@@ -1260,71 +1825,90 @@ static void emit_clmul_function(const struct gen *g)
 {
     unsigned int b = CLMUL_BLOCKS;
     unsigned int j;
+    bool reverse_last = clmul_reverse_last(&g->m);
+    bool ref = g->m.refin;
+    bool little = ref || reverse_last;
+    const char *shift = ref ? "<<" : ">>";
 
-    emit("#ifdef ${NAME}_CLMUL\n"
-         "/*\n"
-         " * Add n bytes, a multiple of 16 and at least %u, to the CRC c, held as for\n"
-         " * ${name}_word(). The CRC is added to the first block; blocks of 128 bits\n"
-         " * are then multiplied forward over the blocks that follow, and combined\n"
-         " * into one. Its 128 bits are added by table to a zero CRC.\n"
+    emit("#ifdef ${NAME}_CLMUL\n");
+    emit_load32(g);
+    emit("/*\n"
+         " * Process at least 4 bytes. XOR the running CRC into the input.\n"
+         " * Keep the last 16 bytes of input available for a partial final fold.\n"
          " */\n"
          "${NAME}_CLMUL_TARGET static uint64_t ${name}_clmul(uint64_t c, const uint8_t *p, size_t n)\n"
-         "{\n", 16 * b);
-    emit(    "const ${name}_v128 k%u = %s;\n", 128 * b, clmul_constants(g, 128 * b));
-    if (b > 1) {
-        emit("const ${name}_v128 k128 = %s;\n", clmul_constants(g, 128));
+         "{\n"
+             "const uint8_t *end = p + n;\n"
+             "size_t tail = n & 15;\n\n"
+             "if (n <= 8) {\n"
+                 "/* Merge overlapping loads into one zero-padded word. */\n"
+                 "unsigned int pad = (unsigned int)(8 - n) * 8;\n"
+                 "uint64_t first = ${name}_load32(p);\n"
+                 "uint64_t last = ${name}_load32(p + (n - 4));\n"
+                 "uint64_t word = %s;\n\n"
+                 "word ^= c %s pad;\n",
+                 ref ? "(first << pad) | (last << 32)" : "(first << (32 - pad)) | last", shift);
+    if (g->tbits > 32) {
+        emit(    "/* Keep the part of the CRC that extends past the input. */\n"
+                 "uint64_t rest = (c %s 32) %s (32 - pad);\n", ref ? ">>" : "<<", ref ? ">>" : "<<");
     }
+    emit(        "return ${name}_reduce(${name}_v128_make(%s), 1)%s;\n"
+             "}\n"
+             "if (n < 16) {\n"
+                 "/* Keep the prefix from the first load and the full last word. */\n"
+                 "unsigned int bits = (unsigned int)(n - 8) * 8;\n"
+                 "uint64_t first = ${name}_load64(p) ^ c;\n"
+                 "uint64_t last = ${name}_load64(p + (n - 8)) ^ (c %s bits);\n\n"
+                 "first %s= 64 - bits;\n"
+                 "return ${name}_reduce(${name}_v128_make(%s), 0);\n"
+             "}\n\n", ref ? "word, 0" : "0, word", g->tbits > 32 ? " ^ rest" : "",
+             ref ? ">>" : "<<", shift, ref ? "last, first" : "first, last");
+    if (reverse_last) {
+        emit("/* These constants shift whole bytes. Reverse only before reduction. */\n");
+    }
+    emit_clmul_constants(g);
     emit(    "${name}_v128 a0 = ${name}_v128_xor(${name}_v128_load(p), ${name}_v128_make(%s));\n",
-             g->m.refin ? "0, c" : "c, 0");
-    for (j = 1; j < b; j++) {
-        emit("${name}_v128 a%u = ${name}_v128_load(p + %u);\n", j, 16 * j);
-    }
-    emit(    "uint8_t bytes[16];\n\n"
-             "p += %u;\n"
-             "n -= %u;\n\n"
-             "/* %u blocks at a time, each multiplied forward over the %u that follow */\n"
-             "while (n >= %u) {\n", 16 * b, 16 * b, b, b, 16 * b);
-    for (j = 0; j < b; j++) {
-        emit(    "a%u = ${name}_v128_xor(${name}_v128_advance(a%u, k%u), ${name}_v128_load(p%s));\n",
-                 j, j, 128 * b, j ? str(" + %u", 16 * j) : "");
-    }
-    emit(        "p += %u;\n"
-                 "n -= %u;\n"
-             "}\n\n", 16 * b, 16 * b);
+             reverse_last ? "0, c >> 56" : g->m.refin ? "0, c" : "c, 0");
+    emit(    "\nn -= tail;\n");
     if (b > 1) {
-        emit("/* Combined into one block */\n");
-        for (j = 1; j < b; j++) {
-            emit("a0 = ${name}_v128_xor(${name}_v128_advance(a0, k128), a%u);\n", j);
-        }
-        emit("\n");
+        emit("if (n < %u) {\n"
+                 "for (size_t i = 16; i < n; i += 16) {\n"
+                     "a0 = ${name}_v128_fold(a0, k128, ${name}_v128_load(p + i));\n"
+                 "}\n"
+             "} else {\n", 16 * b);
     }
-    emit(    "/* The remaining blocks */\n"
-             "while (n >= 16) {\n"
-                 "a0 = ${name}_v128_xor(${name}_v128_advance(a0, k128), ${name}_v128_load(p));\n"
-                 "p += 16;\n"
-                 "n -= 16;\n"
-             "}\n\n"
-             "/* The 128 bits left, added by table to a zero CRC */\n"
-             "${name}_v128_store(bytes, a0);\n"
-             "c = ${name}_word(${name}_load64(bytes));\n"
-             "return ${name}_word(c ^ ${name}_load64(bytes + 8));\n"
+    for (j = 1; j < b; j++) {
+        emit(    "${name}_v128 a%u = ${name}_v128_load(p + %u);\n", j, 16 * j);
+    }
+    emit(        "\n"
+                 "p += %u;\n"
+                 "n -= %u;\n\n"
+                 "/* %u blocks at a time, each multiplied forward over the %u that follow */\n"
+                 "while (n >= %u) {\n", 16 * b, 16 * b, b, b, 16 * b);
+    for (j = 0; j < b; j++) {
+        emit(        "a%u = ${name}_v128_fold(a%u, k%u, ${name}_v128_load(p%s));\n",
+                     j, j, 128 * b, j ? str(" + %u", 16 * j) : "");
+        }
+    emit(            "p += %u;\n"
+                     "n -= %u;\n"
+                 "}\n\n", 16 * b, 16 * b);
+    emit_clmul_remainder(g);
+    emit_clmul_merge(g);
+    if (b > 1) emit("}\n");
+    emit(    "\nif (tail) {\n"
+                 "/* Advance the first tail bytes and replace the overlap in the last load. */\n"
+                 "static const uint8_t masks[48] = {\n"
+                     "128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,\n"
+                     "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,\n"
+                     "128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128\n"
+                 "};\n\n"
+                 "a0 = ${name}_v128_tail(a0, ${name}_v128_load(end - 16), k128,\n"
+                 "                    masks + %s, masks + %s);\n"
+             "}\n"
+             "return ${name}_reduce(%s, 0);\n"
          "}\n"
-         "#endif\n\n");
-}
-
-/* The part of name_update() that uses carry-less multiplication */
-static void emit_clmul_update(const struct gen *g)
-{
-    emit("#ifdef ${NAME}_CLMUL\n"
-         "/* Carry-less multiplication for long data, where the CPU has it */\n"
-         "if (len >= %u && ${name}_have_clmul()) {\n"
-             "size_t n = len & ~(size_t)15;\n\n"
-             "crc = %s;\n"
-             "p += n;\n"
-             "len -= n;\n"
-         "}\n"
-         "#endif\n", CLMUL_CUTOFF,
-         crc_from_word(g, str("${name}_clmul(%s, p, n)", crc_to_word(g))));
+         "#endif\n\n", little ? "tail" : "32 - tail", little ? "16 + tail" : "16 - tail",
+         reverse_last ? str("${name}_v128_reverse(a0)") : "a0");
 }
 
 static reg_t init_register(const struct gen *g)
@@ -1419,10 +2003,22 @@ static void emit_header_comment(const struct gen *g)
             emit(" * Algorithm: %s, %s\n *\n", algorithms[i].name, algorithms[i].description);
         }
     }
+    if (g->algo == ALGO_XOR_FOLD) {
+        if (g->fold.kind != FOLD_NONE) {
+            emit(" * XOR folding starts at %u bytes on x86-64 with AVX2, SSSE3 and PCLMULQDQ.\n",
+                 g->fold.cutoff);
+        } else {
+            emit(" * No XOR schedule selected for this polynomial. Uses clmul.\n");
+        }
+        emit(" *\n");
+    }
     if (g->rust) {
-        if (g->algo == ALGO_CLMUL) {
+        if (uses_clmul(g)) {
             emit(" * Rust selects acceleration at compile time. Enable pclmulqdq on x86-64\n"
-                 " * or aes on ARM64. Other targets use the interleaved implementation.\n *\n");
+                 " * or aes on ARM64. Other targets use the interleaved implementation.\n");
+            emit(" * On x86-64, ssse3 speeds up partial blocks%s.\n",
+                 !m->refin && m->width > 8 ? " and byte reversal" : "");
+            emit(" *\n");
         }
         emit(" * Use calc(data) or pass the state from init() through update() or next()\n"
              " * and call finalize(state) once. All functions use core only.\n"
@@ -1471,7 +2067,8 @@ static void emit_header(const struct gen *g)
         emit("/* Start a CRC calculation */\n");
     }
     emit("static inline ${type} ${name}_init(void)\n{\n");
-    emit("return %s;\n}\n\n", rconst(g, init_register(g)));
+    emit(    "return %s;\n"
+         "}\n\n", rconst(g, init_register(g)));
 
     emit("/* Add one byte */\n");
     emit("static inline ${type} ${name}_next(${type} crc, uint8_t byte)\n{\n");
@@ -1492,17 +2089,27 @@ static void emit_header(const struct gen *g)
     emit("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ${NAME}_H */\n");
 }
 
+static void emit_byte_tail(void)
+{
+    emit("while (len > 0) {\n"
+             "crc = ${name}_next(crc, *p++);\n"
+             "len--;\n"
+         "}\n");
+}
+
+static void emit_xor_fold(const struct gen *g);
+
 static void emit_source(const struct gen *g)
 {
-    const struct model *m = &g->m;
     /*
      * The word algorithm reads 32-bit words, except for registers of 8 bits
      * or less, where indexing with the single bytes is faster
      */
     bool word = g->algo == ALGO_WORD && g->tbits > 8;
     bool bytes4 = g->algo == ALGO_WORD && g->tbits == 8;
-    bool interleaved = g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL;
-    bool clmul = g->algo == ALGO_CLMUL;
+    bool interleaved = g->algo == ALGO_INTERLEAVED || uses_clmul(g);
+    bool clmul = uses_clmul(g);
+    bool fold = g->fold.kind != FOLD_NONE;
 
     emit("/*\n * ${name}.c\n");
     if (!g->stdout_mode) {
@@ -1524,23 +2131,7 @@ static void emit_source(const struct gen *g)
              "#else\n"
              "#define ${NAME}_ALIGNED4(p) (p)\n"
              "#endif\n\n");
-        emit("/*\n"
-             " * Read 4 bytes as a %s-endian value. Compilers turn this into a\n"
-             " * single load, plus a byte swap on %s-endian machines.\n"
-             " */\n", m->refin ? "little" : "big", m->refin ? "big" : "little");
-        if (m->refin) {
-            emit("static inline uint32_t ${name}_load32(const uint8_t *p)\n"
-                 "{\n"
-                     "return (uint32_t)p[0] | (uint32_t)p[1] << 8 |\n"
-                     "       (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;\n"
-                 "}\n\n");
-        } else {
-            emit("static inline uint32_t ${name}_load32(const uint8_t *p)\n"
-                 "{\n"
-                     "return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |\n"
-                     "       (uint32_t)p[2] << 8 | (uint32_t)p[3];\n"
-                 "}\n\n");
-        }
+        emit_load32(g);
         emit("/* Add 4 bytes, read with ${name}_load32() */\n");
         emit("static inline ${type} ${name}_next4(${type} crc, uint32_t w)\n{\n");
         emit_next4_word(g);
@@ -1550,6 +2141,7 @@ static void emit_source(const struct gen *g)
         if (clmul) {
             emit_clmul_helpers(g);
             emit_clmul_function(g);
+            emit_xor_fold(g);
         }
     } else if (bytes4) {
         emit("/* Add 4 bytes */\n");
@@ -1558,49 +2150,89 @@ static void emit_source(const struct gen *g)
         emit("}\n\n");
     }
 
-    emit("${type} ${name}_update(${type} crc, const void *data, size_t len)\n"
+    if (clmul) {
+        /* Keep the fallback's register saves out of the accelerated path. */
+        emit("static ${type} ${name}_fallback(${type} crc, const uint8_t *p, size_t len)\n"
+             "{\n");
+        emit_interleaved_loop(g);
+        emit_byte_tail();
+        emit(    "return crc;\n"
+             "}\n\n");
+    }
+
+    /*
+     * With two hardware paths GCC can inline the table fallback into
+     * update and call update from calc. Share the dispatch instead so
+     * both entry points can reach CLMUL without another call or spills.
+     */
+    emit("%s${type} ${name}_%s(${type} crc, const void *data, size_t len)\n"
          "{\n"
-             "const uint8_t *p = (const uint8_t *)data;\n\n");
+             "const uint8_t *p = (const uint8_t *)data;\n\n",
+         fold ? "static inline " : "", fold ? "dispatch" : "update");
     if (word) {
-        emit(    "/* Single bytes until p is aligned for 32-bit reads */\n"
-                 "while (len > 0 && ((uintptr_t)p & 3) != 0) {\n"
-                     "crc = ${name}_next(crc, *p++);\n"
-                     "len--;\n"
-                 "}\n"
-                 "while (len >= 4) {\n"
-                     "crc = ${name}_next4(crc, ${name}_load32(${NAME}_ALIGNED4(p)));\n"
-                     "p += 4;\n"
-                     "len -= 4;\n"
-                 "}\n");
+        emit("/* Single bytes until p is aligned for 32-bit reads */\n"
+             "while (len > 0 && ((uintptr_t)p & 3) != 0) {\n"
+                 "crc = ${name}_next(crc, *p++);\n"
+                 "len--;\n"
+             "}\n"
+             "while (len >= 4) {\n"
+                 "crc = ${name}_next4(crc, ${name}_load32(${NAME}_ALIGNED4(p)));\n"
+                 "p += 4;\n"
+                 "len -= 4;\n"
+             "}\n");
     } else if (bytes4) {
-        emit(    "while (len >= 4) {\n"
-                     "crc = ${name}_next4(crc, p);\n"
-                     "p += 4;\n"
-                     "len -= 4;\n"
-                 "}\n");
-    } else if (interleaved) {
-        if (clmul) {
-            emit_clmul_update(g);
+        emit("while (len >= 4) {\n"
+                 "crc = ${name}_next4(crc, p);\n"
+                 "p += 4;\n"
+                 "len -= 4;\n"
+             "}\n");
+    } else if (clmul) {
+        emit("if (len >= 4) {\n"
+                 "#ifdef ${NAME}_CLMUL\n");
+        if (fold) {
+            emit(    "#ifdef __x86_64__\n"
+                     "if (__builtin_expect(${name}_have_clmul(), 1))\n"
+                     "#else\n"
+                     "if (${name}_have_clmul())\n"
+                     "#endif\n"
+                     "{\n"
+                         "#ifdef __x86_64__\n"
+                         "if (__builtin_expect(len >= %u, 0) && __builtin_cpu_supports(\"avx2\")) {\n"
+                             "return %s;\n"
+                         "}\n"
+                         "#endif\n", g->fold.cutoff,
+                 crc_from_word(g, str("${name}_xor_fold(%s, p, len)", crc_to_word(g))));
+        } else {
+            emit(    "if (${name}_have_clmul()) {\n");
         }
+        emit(        "return %s;\n"
+                 "}\n"
+                 "#endif\n"
+                 "return ${name}_fallback(crc, p, len);\n"
+             "}\n", crc_from_word(g, str("${name}_clmul(%s, p, len)", crc_to_word(g))));
+    } else if (interleaved) {
         emit_interleaved_loop(g);
     }
     if (word || bytes4 || interleaved) {
-        emit(    "while (len > 0) {\n"
-                     "crc = ${name}_next(crc, *p++);\n"
-                     "len--;\n"
-                 "}\n");
+        emit_byte_tail();
     } else {
-        emit(    "for (size_t i = 0; i < len; i++) {\n"
-                     "crc = ${name}_next(crc, p[i]);\n"
-                 "}\n");
+        emit("for (size_t i = 0; i < len; i++) {\n"
+                 "crc = ${name}_next(crc, p[i]);\n"
+             "}\n");
     }
-    emit(        "return crc;\n"
+    emit(    "return crc;\n"
          "}\n\n");
 
+    if (fold) {
+        emit("${type} ${name}_update(${type} crc, const void *data, size_t len)\n"
+             "{\n"
+                 "return ${name}_dispatch(crc, data, len);\n"
+             "}\n\n");
+    }
     emit("${type} ${name}_calc(const void *data, size_t len)\n"
          "{\n"
-             "return ${name}_final(${name}_update(${name}_init(), data, len));\n"
-         "}\n");
+             "return ${name}_final(${name}_%s(${name}_init(), data, len));\n"
+         "}\n", fold ? "dispatch" : "update");
 }
 
 /* Deterministic pseudo-random bytes for the test data (splitmix64) */
@@ -1615,7 +2247,7 @@ static uint64_t random_next(uint64_t *state)
 
 #define TEST_OFFSETS 8
 #define TEST_INTERLEAVED_LENGTHS(interleave) (4 * 8 * (interleave) + 9)
-#define TEST_CLMUL_LENGTHS (CLMUL_CUTOFF + 3 * 16 * CLMUL_BLOCKS + 3 * 16 + 16)
+#define TEST_CLMUL_LENGTHS (5 * 16 * CLMUL_BLOCKS)
 #define TEST_MAX_LENGTHS (TEST_INTERLEAVED_LENGTHS(8) > TEST_CLMUL_LENGTHS ? \
                           TEST_INTERLEAVED_LENGTHS(8) : TEST_CLMUL_LENGTHS)
 
@@ -1632,6 +2264,7 @@ static unsigned int test_lengths(const struct gen *g)
     switch (g->algo) {
     case ALGO_INTERLEAVED:
         return interleaved;
+    case ALGO_XOR_FOLD:
     case ALGO_CLMUL:
         return interleaved > clmul ? interleaved : clmul;
     default:
@@ -1688,6 +2321,40 @@ static void emit_test_vectors(const struct gen *g)
     emit(g->rust ? "];\n\n" : "};\n\n");
 }
 
+/* Exercise the long-input kernel without embedding another large vector. */
+static void emit_fold_test(const struct gen *g)
+{
+    if (g->fold.kind == FOLD_NONE) return;
+    unsigned int len = g->fold.cutoff + 519;
+    uint8_t *data = malloc(len);
+    if (!data) fail("out of memory");
+    for (unsigned int i = 0; i < len; i++) {
+        data[i] = (uint8_t)(i ^ (i >> 7));
+    }
+    const char *want = hex(crc_reference(&g->m, data, len), (g->m.width + 3) / 4);
+    free(data);
+
+    if (g->rust) {
+        emit("#[test]\n"
+             "fn long_input() {\n"
+                 "let mut data = [0u8; %u];\n"
+                 "for (i, b) in data.iter_mut().enumerate() {\n"
+                     "*b = (i ^ (i >> 7)) as u8;\n"
+                 "}\n"
+                 "assert_eq!(calc(&data), %s);\n"
+             "}\n\n", len, want);
+    } else {
+        /* Some 16-bit targets limit individual objects to PTRDIFF_MAX bytes. */
+        emit("#if PTRDIFF_MAX >= %u\n"
+             "static uint8_t data[%u];\n"
+             "for (size_t i = 0; i < sizeof(data); i++) {\n"
+                 "data[i] = (uint8_t)(i ^ (i >> 7));\n"
+             "}\n"
+             "test(${name}_calc(data, sizeof(data)) == %s, \"long input\", 0, sizeof(data));\n"
+             "#endif\n\n", len, len, want);
+    }
+}
+
 static void emit_test(const struct gen *g)
 {
     const struct model *m = &g->m;
@@ -1717,8 +2384,9 @@ static void emit_test(const struct gen *g)
          "}\n\n");
 
     emit("int main(void)\n"
-         "{\n"
-             "test(${name}_calc(\"123456789\", 9) == %s, \"check value\", 0, 9);\n\n"
+         "{\n");
+    emit_fold_test(g);
+    emit(    "test(${name}_calc(\"123456789\", 9) == %s, \"check value\", 0, 9);\n\n"
              "for (size_t offset = 0; offset < %u; offset++) {\n"
                  "for (size_t length = 0; length < %u; length++) {\n"
                      "const uint8_t *p = test_data + offset;\n"
@@ -1769,10 +2437,10 @@ static void emit_rust_next(const struct gen *g)
     case ALGO_BITWISE:
         emit("let mut i = 0;\n"
              "while i < 8 {\n"
-             "let bit = crc & %s;\n"
-             "let feedback = if bit != 0 { %s } else { 0 };\n"
-             "crc = (crc %s 1) ^ feedback;\n"
-             "i += 1;\n"
+                 "let bit = crc & %s;\n"
+                 "let feedback = if bit != 0 { %s } else { 0 };\n"
+                 "crc = (crc %s 1) ^ feedback;\n"
+                 "i += 1;\n"
              "}\n"
              "crc\n", right ? "1" : rconst(g, (reg_t)1 << (t - 1)), poly, op);
         break;
@@ -1809,15 +2477,18 @@ static void emit_rust_word(const struct gen *g, unsigned int bytes, unsigned int
     emit("#[inline]\n"
          "fn %s(x: u%u) -> %s {\n",
          part ? "word_skip" : "word", bytes * 8, bytes == 8 ? "u64" : g->crc_type);
-    if (part) {
-        emit_table_parts(g, part, 8);
+    bool split = uses_clmul(g) && !part;
+    if (part || split) {
+        emit_table_parts(g, part ? part : 1, part ? 8 : 7);
         emit("\n");
     }
-    emit("let b = x.to_%s_bytes();\n", endian);
+    emit(    "let b = x.to_%s_bytes();\n", endian);
     if (bytes == 8 && g->tbits < 64) emit("let crc = ");
     for (i = 0; i < bytes; i++) {
         unsigned int base = (bytes - i - 1) * 256;
-        emit("%sTABLE[%sb[%u] as usize]%s\n", i ? "\t^ " : "",
+        const char *table = split && base ? "WORDS" : "TABLE";
+        if (split && base) base -= 256;
+        emit("%s%s[%sb[%u] as usize]%s\n", i ? "\t^ " : "", table,
              base ? str("%u + ", base) : "", i, i + 1 < bytes ? "" :
              bytes == 8 && g->tbits < 64 ? ";" : "");
     }
@@ -1836,150 +2507,937 @@ static void emit_rust_word(const struct gen *g, unsigned int bytes, unsigned int
 #define RUST_CLMUL "#[cfg(" RUST_FEATURES ")]\n"
 #define RUST_NO_CLMUL "#[cfg(not(" RUST_FEATURES "))]\n"
 
-/* After folding, fewer than 16 bytes remain. Shorter inputs can only
- * interleave if two groups fit below the folding threshold. */
-static bool rust_skip_only_in_fallback(const struct gen *g)
-{
-    return g->algo == ALGO_CLMUL && 16 * g->interleave >= CLMUL_CUTOFF;
-}
-
 static void emit_rust_interleaved(const struct gen *g)
 {
     unsigned int n = g->interleave;
     unsigned int group = n * 8;
 
     if (n > 1) {
-        if (rust_skip_only_in_fallback(g)) emit(RUST_NO_CLMUL);
         emit("let data = {\n"
-             "let mut data = data;\n"
-             "if data.len() >= %u {\n"
-             "let mut lanes = [0u64; %u];\n"
-             "lanes[0] = c;\n"
-             "while data.len() >= %u {\n"
-             "let (group, rest) = data.split_at(%u);\n"
-             "for (lane, bytes) in lanes.iter_mut().zip(group.chunks_exact(8)) {\n"
-             "*lane = word_skip(*lane ^ load(bytes));\n"
-             "}\n"
-             "data = rest;\n"
-             "}\n"
-             "let (last, rest) = data.split_at(%u);\n"
-             "c = 0;\n"
-             "for (lane, bytes) in lanes.iter().zip(last.chunks_exact(8)) {\n"
-             "c = word(c ^ *lane ^ load(bytes));\n"
-             "}\n"
-             "data = rest;\n"
-             "}\n"
-             "data\n"
+                 "let mut data = data;\n"
+                 "if data.len() >= %u {\n"
+                     "let mut lanes = [0u64; %u];\n"
+                     "lanes[0] = c;\n"
+                     "while data.len() >= %u {\n"
+                         "let (group, rest) = data.split_at(%u);\n"
+                         "for (lane, bytes) in lanes.iter_mut().zip(group.chunks_exact(8)) {\n"
+                             "*lane = word_skip(*lane ^ load(bytes));\n"
+                         "}\n"
+                         "data = rest;\n"
+                     "}\n"
+                     "let (last, rest) = data.split_at(%u);\n"
+                     "c = 0;\n"
+                     "for (lane, bytes) in lanes.iter().zip(last.chunks_exact(8)) {\n"
+                         "c = word(c ^ *lane ^ load(bytes));\n"
+                     "}\n"
+                     "data = rest;\n"
+                 "}\n"
+                 "data\n"
              "};\n", group * 2, n, group * 2, group, group);
     }
     emit("let mut words = data.chunks_exact(8);\n"
          "for bytes in &mut words {\n"
-         "c = word(c ^ load(bytes));\n"
+             "c = word(c ^ load(bytes));\n"
          "}\n");
+}
+
+static void emit_rust_block(bool little)
+{
+    if (!little) {
+        emit("#[cfg(target_arch = \"x86_64\")]\n"
+             "#[inline]\n"
+             "fn block(bytes: &[u8]) -> u128 {\n"
+                 "use core::arch::x86_64::*;\n"
+                 "let b: [u8; 16] = bytes.try_into().unwrap();\n"
+                 "// Swap bytes, then halfwords, then reverse the four words.\n"
+                 "// With SSSE3, LLVM can combine these into one byte shuffle.\n"
+                 "// SAFETY: cfg above requires SSE2. All bit patterns are valid.\n"
+                 "unsafe {\n"
+                     "let x = core::mem::transmute::<[u8; 16], __m128i>(b);\n"
+                     "let x = _mm_or_si128(_mm_slli_epi16::<8>(x), _mm_srli_epi16::<8>(x));\n"
+                     "let x = _mm_or_si128(_mm_slli_epi32::<16>(x), _mm_srli_epi32::<16>(x));\n"
+                     "core::mem::transmute::<__m128i, u128>(_mm_shuffle_epi32::<0x1b>(x))\n"
+                 "}\n"
+             "}\n\n"
+             "#[cfg(target_arch = \"aarch64\")]\n");
+    }
+    emit("#[inline]\n"
+         "fn block(bytes: &[u8]) -> u128 {\n"
+             "u128::from_%s_bytes(bytes.try_into().unwrap())\n"
+         "}\n\n", little ? "le" : "be");
+}
+
+static void emit_rust_clmul_tail(bool little)
+{
+    emit("\n// Advance the first few bytes and replace the overlap in the last load.\n"
+         "let tail = data.len() & 15;\n"
+         "if tail != 0 {\n"
+             "let last = block(&data[data.len() - 16..]);\n"
+             "#[cfg(all(target_arch = \"x86_64\", target_feature = \"ssse3\"))]\n"
+             "let (head, rest) = {\n"
+                 "use core::arch::x86_64::*;\n"
+                 "use core::mem::transmute;\n"
+                 "// A high bit in a shuffle index selects zero.\n"
+                 "const MASKS: [[u8; 16]; 3] = [\n"
+                     "[128; 16],\n"
+                     "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],\n"
+                     "[128; 16],\n"
+                 "];\n"
+                 "// SAFETY: SSSE3 is enabled. With tail in 1..=15 both 16-byte\n"
+                 "// loads fit in MASKS. All u128 and __m128i bit patterns are valid.\n"
+                 "unsafe {\n"
+                     "let p = MASKS.as_ptr().cast::<u8>();\n"
+                     "let first = _mm_loadu_si128(p.add(%s).cast());\n"
+                     "let mask = _mm_loadu_si128(p.add(%s).cast());\n"
+                     "let a = transmute::<u128, __m128i>(x);\n"
+                     "let last = transmute::<u128, __m128i>(last);\n"
+                     "let head = _mm_shuffle_epi8(a, first);\n"
+                     "let end = _mm_shuffle_epi8(a, mask);\n"
+                     "let keep = _mm_cmpgt_epi8(_mm_setzero_si128(), mask);\n"
+                     "let rest = _mm_or_si128(end, _mm_and_si128(last, keep));\n"
+                     "(\n"
+                         "\ttransmute::<__m128i, u128>(head),\n"
+                         "\ttransmute::<__m128i, u128>(rest),\n"
+                     ")\n"
+                 "}\n"
+             "};\n"
+             "#[cfg(not(all(target_arch = \"x86_64\", target_feature = \"ssse3\")))]\n"
+             "let (head, rest) = {\n"
+                 "let bits = tail * 8;\n"
+                 "let head = x %s (128 - bits);\n"
+                 "let rest = (x %s bits) | (last & (u128::MAX %s (128 - bits)));\n"
+                 "(head, rest)\n"
+             "};\n"
+             "x = advance(head, K128) ^ rest;\n"
+         "}\n\n", little ? "tail" : "32 - tail", little ? "16 + tail" : "16 - tail",
+         little ? "<<" : ">>", little ? ">>" : "<<", little ? "<<" : ">>");
 }
 
 static void emit_rust_clmul(const struct gen *g)
 {
-    const char *endian = g->m.refin ? "le" : "be";
     unsigned int b = CLMUL_BLOCKS;
+    struct reduction r = clmul_reduction(&g->m);
+    bool ref = g->m.refin;
+    bool reverse_last = clmul_reverse_last(&g->m);
+    bool little = ref || reverse_last;
 
     emit(RUST_CLMUL
-         "fn fold(c: u64, data: &[u8]) -> u64 {\n"
-         "#[inline]\n"
-         "fn block(bytes: &[u8]) -> u128 {\n"
-         "u128::from_%s_bytes(bytes.try_into().unwrap())\n"
-         "}\n\n", endian);
-    emit("#[cfg(all(\n" RUST_X86("\t") "))]\n"
-         "#[inline]\n"
-         "fn advance(x: u128, k: u128) -> u128 {\n"
-         "use core::arch::x86_64::*;\n"
-         "// SAFETY: cfg above requires both SSE2 and PCLMULQDQ.\n"
-         "// Both types hold 128 bits with no padding or invalid bit patterns.\n"
-         "unsafe {\n"
-         "let a = core::mem::transmute::<u128, __m128i>(x);\n"
-         "let b = core::mem::transmute::<u128, __m128i>(k);\n"
-         "let lo = _mm_clmulepi64_si128::<0x00>(a, b);\n"
-         "let hi = _mm_clmulepi64_si128::<0x11>(a, b);\n"
-         "core::mem::transmute::<__m128i, u128>(_mm_xor_si128(lo, hi))\n"
-         "}\n"
-         "}\n\n"
-         "#[cfg(all(\n" RUST_ARM("\t") "))]\n"
-         "#[inline]\n"
-         "fn advance(x: u128, k: u128) -> u128 {\n"
-         "use core::arch::aarch64::vmull_p64;\n"
-         "// SAFETY: cfg above requires NEON and AES (including PMULL).\n"
-         "unsafe { vmull_p64(x as u64, k as u64) ^ vmull_p64((x >> 64) as u64, (k >> 64) as u64) }\n"
+         "fn update_blocks(c: u64, data: &[u8]) -> (u64, &[u8]) {\n");
+    emit_rust_block(little);
+    emit(    "#[cfg(all(\n" RUST_X86("\t") "))]\n"
+             "#[inline]\n"
+             "fn mul<const SELECT: i32>(x: u128, k: u128) -> u128 {\n"
+                 "use core::arch::x86_64::*;\n"
+                 "// SAFETY: cfg above requires both SSE2 and PCLMULQDQ.\n"
+                 "// Both types hold 128 bits with no padding or invalid bit patterns.\n"
+                 "unsafe {\n"
+                     "let a = core::mem::transmute::<u128, __m128i>(x);\n"
+                     "let b = core::mem::transmute::<u128, __m128i>(k);\n"
+                     "core::mem::transmute::<__m128i, u128>(_mm_clmulepi64_si128::<SELECT>(a, b))\n"
+                 "}\n"
+             "}\n\n"
+             "#[cfg(all(\n" RUST_ARM("\t") "))]\n"
+             "#[inline]\n"
+             "fn mul<const SELECT: i32>(x: u128, k: u128) -> u128 {\n"
+                 "use core::arch::aarch64::vmull_p64;\n"
+                 "// SAFETY: cfg above requires NEON and AES (including PMULL).\n"
+                 "let a = (x >> ((SELECT & 1) * 64)) as u64;\n"
+                 "let b = (k >> ((SELECT >> 4) * 64)) as u64;\n"
+                 "unsafe { vmull_p64(a, b) }\n"
+             "}\n\n"
+             "#[inline]\n"
+             "fn advance(x: u128, k: u128) -> u128 {\n"
+                 "mul::<0x00>(x, k) ^ mul::<0x11>(x, k)\n"
+             "}\n\n");
+    emit(    "// Barrett reduction. A single word needs only one reciprocal product.\n"
+             "#[inline]\n"
+             "fn reduce(x: u128, single_word: bool) -> u64 {\n"
+                 "const INV: u128 = 0x%016" PRIx64 "%016" PRIx64 ";\n"
+                 "const POLY: u128 = 0x%016" PRIx64 ";\n", r.hi, r.lo, r.poly);
+    if (ref) {
+        emit(    "let mut q = mul::<0x01>(x, INV);\n"
+                 "if !single_word {\n"
+                     "q ^= mul::<0x10>(x, INV) ^ (mul::<0x00>(x, INV) >> 64);\n"
+                 "}\n"
+                 "(mul::<0x00>(q, POLY) >> 64) as u64%s\n", r.top ? " ^ q as u64" : "");
+    } else {
+        emit(    "let mut cross = mul::<0x10>(x, INV);\n"
+                 "let mut q = x;\n"
+                 "if !single_word {\n"
+                     "cross ^= mul::<0x01>(x, INV);\n"
+                     "q ^= mul::<0x11>(x, INV);\n"
+                 "}\n"
+                 "q ^= cross >> 64;\n"
+                 "mul::<0x00>(q, POLY) as u64\n");
+    }
+    emit(    "}\n\n"
+             "let n = data.len();\n"
+             "if n < 16 {\n"
+                 "if n > 8 {\n"
+                     "// Keep the prefix from the first load and the full last word.\n"
+                     "let bits = (n - 8) * 8;\n"
+                     "let first = u64::from_%s_bytes(data[..8].try_into().unwrap()) ^ c;\n"
+                     "let last = u64::from_%s_bytes(data[n - 8..].try_into().unwrap()) ^ (c %s bits);\n"
+                     "let first = first %s (64 - bits);\n"
+                     "let x = ((%s as u128) << 64) | %s as u128;\n"
+                     "return (reduce(x, false), &[]);\n"
+                 "}\n", ref ? "le" : "be", ref ? "le" : "be", ref ? ">>" : "<<",
+             ref ? "<<" : ">>", ref ? "last" : "first", ref ? "first" : "last");
+    emit(        "// Merge overlapping loads into one zero-padded word.\n"
+                 "let pad = (8 - n) * 8;\n"
+                 "let first = u32::from_%s_bytes(data[..4].try_into().unwrap()) as u64;\n"
+                 "let last = u32::from_%s_bytes(data[n - 4..].try_into().unwrap()) as u64;\n"
+                 "let word = %s;\n"
+                 "let word = (word ^ (c %s pad)) as u128;\n",
+                 ref ? "le" : "be", ref ? "le" : "be",
+                 ref ? "(first << pad) | (last << 32)" : "(first << (32 - pad)) | last", ref ? "<<" : ">>");
+    if (g->tbits > 32) {
+        emit(    "// Keep the part of the CRC that extends past the input.\n"
+                 "let rest = (c %s 32) %s (32 - pad);\n", ref ? ">>" : "<<", ref ? ">>" : "<<");
+    }
+    emit(        "return (reduce(%s, true)%s, &[]);\n"
+             "}\n\n", ref ? "word << 64" : "word", g->tbits > 32 ? " ^ rest" : "");
+    if (reverse_last) {
+        emit("// These constants shift whole bytes. Reverse only before reduction.\n");
+    }
+    emit_clmul_constants(g);
+    emit(    "let seed = %s;\n", reverse_last ? "(c >> 56) as u128" :
+             ref ? "c as u128" : "(c as u128) << 64");
+    if (b > 1) {
+        emit("let mut x = if data.len() < %u {\n"
+                 "let mut x = seed ^ block(&data[..16]);\n"
+                 "for bytes in data[16..].chunks_exact(16) {\n"
+                     "x = advance(x, K128) ^ block(bytes);\n"
+                 "}\n"
+                 "x\n"
+             "} else {\n", 16 * b);
+    }
+    /* chunks_exact avoids division when the group size is a power of two. */
+    bool power_of_two = (b & (b - 1)) == 0;
+    emit(        "let (first, %stail) = data.split_at(%u);\n"
+                 "let mut lanes = [0u128; %u];\n"
+                 "lanes[0] = seed;\n"
+                 "for (lane, bytes) in lanes.iter_mut().zip(first.chunks_exact(16)) {\n"
+                     "*lane ^= block(bytes);\n"
+                 "}\n", power_of_two ? "" : "mut ", b * 16, b);
+    if (power_of_two) {
+        emit(    "let mut groups = tail.chunks_exact(%u);\n"
+                 "for group in &mut groups {\n", b * 16);
+    } else {
+        emit(    "while tail.len() >= %u {\n"
+                     "let (group, rest) = tail.split_at(%u);\n"
+                     "tail = rest;\n", b * 16, b * 16);
+    }
+    emit(            "for (lane, bytes) in lanes.iter_mut().zip(group.chunks_exact(16)) {\n"
+                         "*lane = advance(*lane, K%u) ^ block(bytes);\n"
+                     "}\n"
+                 "}\n\n", 128 * b);
+    if (power_of_two && b > 1) emit("let tail = groups.remainder();\n");
+    emit_clmul_remainder(g);
+    emit_clmul_merge(g);
+    emit(b > 1 ? "lanes[0]\n};\n" : "let mut x = lanes[0];\n");
+    emit_rust_clmul_tail(little);
+    if (reverse_last) emit("let x = x.swap_bytes();\n");
+    emit(    "(reduce(x, false), &[])\n"
          "}\n\n");
-    emit("const GROUP: u128 = %s;\n"
-         "const SINGLE: u128 = %s;\n"
-         "let mut groups = data.chunks_exact(%u);\n"
-         "let mut lanes = [0u128; %u];\n"
-         "lanes[0] = %s;\n"
-         "let first = groups.next().unwrap();\n"
-         "for (lane, bytes) in lanes.iter_mut().zip(first.chunks_exact(16)) {\n"
-         "*lane ^= block(bytes);\n"
-         "}\n"
-         "for group in &mut groups {\n"
-         "for (lane, bytes) in lanes.iter_mut().zip(group.chunks_exact(16)) {\n"
-         "*lane = advance(*lane, GROUP) ^ block(bytes);\n"
-         "}\n"
-         "}\n"
-         "let mut x = lanes[0];\n"
-         "for &lane in &lanes[1..] {\n"
-         "x = advance(x, SINGLE) ^ lane;\n"
-         "}\n"
-         "for bytes in groups.remainder().chunks_exact(16) {\n"
-         "x = advance(x, SINGLE) ^ block(bytes);\n"
-         "}\n"
-         "let bytes = x.to_%s_bytes();\n"
-         "word(word(load(&bytes[..8])) ^ load(&bytes[8..]))\n"
-         "}\n\n", clmul_constants(g, 128 * b), clmul_constants(g, 128), b * 16, b,
-         g->m.refin ? "c as u128" : "(c as u128) << 64", endian);
+}
+
+static bool shrink_sparse(const struct gen *g)
+{
+    return g->fold.kind == FOLD_SPARSE && g->fold.taps[0] == 16 &&
+           g->m.width == 16 && (g->m.poly == 0x8005 || g->m.poly == 0x1021);
+}
+
+/*
+ * Each step eliminates the oldest 32-byte coefficient. XOR it into
+ * the positions of all interior taps. The constant term wraps around
+ * to the oldest slot, where it is combined with the next input block.
+ * Unroll one group so the compiler can allocate the state to registers.
+ */
+static void emit_sparse_steps(const struct gen *g, unsigned int steps)
+{
+    const struct fold_plan *f = &g->fold;
+    unsigned int d = f->taps[0];
+    const char *op = !g->rust && shrink_sparse(g) ? str("${name}_v256_xor") : "_mm256_xor_si256";
+
+    for (unsigned int i = 0; i < steps; i++) {
+        for (unsigned int j = 1; j < f->count - 1; j++) {
+            unsigned int k = (i + d - f->taps[j]) % d;
+            emit("a%u = %s(a%u, a%u);\n", k, op, k, i);
+        }
+        const char *ptr = str(g->rust ? "p.as_ptr().add(%u).cast()" : "(const void *)(p + %u)",
+                              32 * i);
+        emit("a%u = %s(a%u, _mm256_loadu_si256(%s));\n", i, op, i, ptr);
+    }
+    if (g->rust) {
+        emit("p = &p[%u..];\n", 32 * steps);
+    } else {
+        emit("p += %u;\n"
+             "n -= %u;\n", 32 * steps, 32 * steps);
+    }
+    if (steps < d) {
+        for (unsigned int i = 0; i < steps; i++) {
+            emit(g->rust ? "let old%u = a%u;\n" : "__m256i old%u = a%u;\n", i, i);
+        }
+        for (unsigned int i = 0; i < d - steps; i++) {
+            emit("a%u = a%u;\n", i, i + steps);
+        }
+        for (unsigned int i = 0; i < steps; i++) {
+            emit("a%u = old%u;\n", d - steps + i, i);
+        }
+    }
+}
+
+/*
+ * For the two common degree-16 polynomials, halve the state twice
+ * before handing it to CLMUL. A pair of coefficients fits a vector
+ * at each scale. A delay of 2k + 1 needs the high half of vector
+ * i - k - 1 and the low half of i - k. Only the first eight vectors
+ * feed back. The last eight are the remainder.
+ *
+ * XMODEM uses delays 4, 11, 16. For ARC avoid the one-step dependency
+ * by reducing modulo x^15 + x + 1 (delays 14, 15) and tracking the
+ * missing x + 1 factor separately. Every elimination changes parity
+ * by the parity of the coefficient. Restore it by adding a multiple
+ * of the trinomial at the last scale.
+ */
+static void emit_sparse_halve(const struct gen *g, bool first, bool arc)
+{
+    const char *type = g->rust ? "let" : first ? "__m256i" : "__m128i";
+    const char *op = first ? "_mm256_xor_si256" : "_mm_xor_si128";
+    const char *zero = first ? "zero256" : "zero128";
+    const char *v = first ? "b" : "r";
+    unsigned int even = arc ? 7 : 2;
+    unsigned int odd = arc ? 7 : 5;
+
+    emit("%s %s = %s;\n", type, zero, first ? "_mm256_setzero_si256()" : "_mm_setzero_si128()");
+    for (unsigned int i = 0; i < 16; i++) {
+        const char *x = first ? str("a%u", i) :
+            g->rust ? str("_mm256_extracti128_si256::<%u>(b%u)", i % 2, 8 + i / 2) :
+                      str("_mm256_extracti128_si256(b%u, %u)", 8 + i / 2, i % 2);
+        emit("%s %s%u = %s;\n", type, v, i, x);
+        if (i >= even && i < even + 8) {
+            emit("%s%s%u = %s(%s%u, %s%u);\n", g->rust ? "let " : "", v, i, op, v, i, v, i - even);
+        }
+        if (i >= odd && i <= odd + 8) {
+            const char *lo = i == odd ? zero : str("%s%u", v, i - odd - 1);
+            const char *hi = i == odd + 8 ? zero : str("%s%u", v, i - odd);
+            const char *pair = first ?
+                str(g->rust ? "_mm256_permute2x128_si256::<0x21>(%s, %s)" :
+                              "_mm256_permute2x128_si256(%s, %s, 0x21)", lo, hi) :
+                str(g->rust ? "_mm_alignr_epi8::<8>(%s, %s)" :
+                              "_mm_alignr_epi8(%s, %s, 8)", hi, lo);
+            emit("%s%s%u = %s(%s%u, %s);\n", g->rust ? "let " : "", v, i, op, v, i, pair);
+        }
+        if (!arc && i >= 8) {
+            emit("%s%s%u = %s(%s%u, %s%u);\n", g->rust ? "let " : "", v, i, op, v, i, v, i - 8);
+        }
+    }
+    if (arc) {
+        const char *sum = first ? "parity" : "bits";
+        emit("%s %s = %s0;\n", type, sum, v);
+        for (unsigned int i = 1; i < 8; i++) {
+            emit("%s%s = %s(%s, %s%u);\n", g->rust ? "let " : "", sum, op, sum, v, i);
+        }
+    }
+}
+
+/* The web generator also reads this description of the selected fold. */
+static void emit_fold_info(const struct gen *g, unsigned int scratch)
+{
+    const struct fold_plan *f = &g->fold;
+    const char *kind = f->kind == FOLD_PERIOD ? "periodic" :
+                       f->kind == FOLD_SPARSE ? "sparse" : "mixed";
+
+    emit("/*\n"
+         " * XOR fold: %s, %u-byte scratch buffer\n"
+         " * Powers of x^8: ", kind, scratch);
+    if (f->kind == FOLD_PERIOD) {
+        emit("%u, 0", f->period);
+    } else {
+        unsigned int scale = f->kind == FOLD_SPARSE ? 32 : 1;
+        for (unsigned int i = 0; i < f->count; i++) {
+            emit("%s%u", i ? ", " : "", scale * f->taps[i]);
+        }
+    }
+    emit("\n */\n");
+}
+
+static void emit_fold_sparse(const struct gen *g)
+{
+    const struct fold_plan *f = &g->fold;
+    unsigned int d = f->taps[0];
+    unsigned int group = d * 32;
+    unsigned int steps = d;
+    bool arc = g->m.width == 16 && g->m.poly == 0x8005;
+    bool shrink = shrink_sparse(g);
+    unsigned int size = shrink ? 128 : group;
+    unsigned int levels = shrink ? 3 : 2;
+
+    if (g->rust) {
+        emit("let (first, mut p) = data.split_at(%u);\n"
+             "// SAFETY: cfg guarantees AVX2. Each group fits its input slice,\n"
+             "// and the final stores fit the fixed-size prefix of tmp.\n"
+             "unsafe {\n"
+                 "let seed = _mm256_zextsi128_si256(_mm_cvtsi64_si128(%s as i64));\n",
+             group, g->m.refin ? "c" : "c.swap_bytes()");
+    } else {
+        emit("__m256i seed = _mm256_zextsi128_si256(_mm_cvtsi64_si128((long long)%s));\n",
+             g->m.refin ? "c" : "__builtin_bswap64(c)");
+    }
+    for (unsigned int i = 0; i < d; i++) {
+        emit(g->rust ? "let mut a%u = _mm256_loadu_si256(first.as_ptr().add(%u).cast());\n" :
+                       "__m256i a%u = _mm256_loadu_si256((const void *)(p + %u));\n", i, 32 * i);
+    }
+    emit("a0 = _mm256_xor_si256(a0, seed);\n");
+    if (!g->rust) {
+        emit("p += %u;\n"
+             "n -= %u;\n", group, group);
+    }
+
+    emit("\n");
+    /* After whole groups, consume successively smaller partial groups. */
+    for (unsigned int j = 0; j <= levels; j++) {
+        const char *keyword = j == 0 ? "while" : "if";
+        emit(g->rust ? "%s p.len() >= %u {\n" : "%s (n >= %u) {\n", keyword, 32 * steps);
+        emit_sparse_steps(g, steps);
+        emit("}\n\n");
+        if (j < levels) {
+            steps = (steps + 1) / 2;
+        }
+    }
+
+    if (shrink) {
+        emit(g->rust ? "// Reduce at 128 and 64 bits per coefficient.\n" :
+                       "/* Reduce at 128 and 64 bits per coefficient */\n");
+        emit_sparse_halve(g, true, arc);
+        emit_sparse_halve(g, false, arc);
+        if (arc) {
+            emit(g->rust ?
+                 "// Restore parity with a multiple of x^15 + x + 1.\n"
+                 "let bits = _mm_xor_si128(bits, _mm256_extracti128_si256::<0>(parity));\n"
+                 "let bits = _mm_xor_si128(bits, _mm256_extracti128_si256::<1>(parity));\n"
+                 "let fix = _mm_xor_si128(bits, _mm_srli_si128::<8>(bits));\n"
+                 "let fix = _mm_unpacklo_epi64(fix, _mm_setzero_si128());\n"
+                 "let r8 = _mm_xor_si128(r8, fix);\n"
+                 "let r15 = _mm_xor_si128(r15, _mm_unpacklo_epi64(fix, fix));\n" :
+                 "/* Restore parity with a multiple of x^15 + x + 1 */\n"
+                 "bits = _mm_xor_si128(bits, _mm256_extracti128_si256(parity, 0));\n"
+                 "bits = _mm_xor_si128(bits, _mm256_extracti128_si256(parity, 1));\n"
+                 "__m128i fix = _mm_xor_si128(bits, _mm_srli_si128(bits, 8));\n"
+                 "fix = _mm_unpacklo_epi64(fix, _mm_setzero_si128());\n"
+                 "r8 = _mm_xor_si128(r8, fix);\n"
+                 "r15 = _mm_xor_si128(r15, _mm_unpacklo_epi64(fix, fix));\n");
+        }
+    }
+
+    /* Copy a fixed suffix ending at the input end. The state overwrites its overlap. */
+    unsigned int tail = steps * 32;
+    emit_fold_info(g, size + tail);
+    if (g->rust) {
+        emit("let n = p.len();\n"
+             "let mut tmp = [0u8; %u];\n"
+             "tmp[%u + n..%u + n].copy_from_slice(&data[data.len() - %u..]);\n",
+             size + tail, size - tail, size, tail);
+    } else {
+        emit("uint8_t tmp[%u];\n"
+             "memcpy(tmp + %u + n, p + n - %u, %u);\n", size + tail, size - tail, tail, tail);
+    }
+    for (unsigned int i = 0; i < (shrink ? 8 : d); i++) {
+        const char *store = shrink ? "_mm_storeu_si128" : "_mm256_storeu_si256";
+        emit(g->rust ? "%s(tmp.as_mut_ptr().add(%u).cast(), %s%u);\n" :
+                       "%s((void *)(tmp + %u), %s%u);\n", store, (shrink ? 16 : 32) * i,
+             shrink ? "r" : "a", shrink ? i + 8 : i);
+    }
+    if (g->rust) {
+        emit(    "update_blocks(0, &tmp[..%u + n]).0\n"
+             "}\n", size);
+    } else {
+        emit("_mm256_zeroupper();\n"
+             "return ${name}_clmul(0, tmp, %u + n);\n", size);
+    }
+}
+
+/*
+ * The prefix representative moves past the XOR stream by groups * d + 16
+ * bytes. Split the group count into two hex digits, including the extra
+ * block in the low digit. Generate the powers by stepping d bytes at a
+ * time modulo P so even the longest distance works with 16-bit int.
+ */
+static void emit_mixed_powers(const struct gen *g, unsigned int d)
+{
+    const struct model *m = &g->m;
+    reg_t step = xpow_mod(m, 8 * d);
+    reg_t x = xpow_mod(m, 8 * d - m->refin);
+
+    emit(g->rust ? "const POWERS: [u128; 31] = [\n" : "static const uint64_t powers[31][2] = {\n");
+    for (unsigned int i = 0; i <= 240; i++) {
+        if (i < 16 || i % 16 == 0) {
+            reg_t lo = !i ? xpow_mod(m, 128 - m->refin) :
+                       i < 16 ? feed_bits(m, x, 0, 128) : x;
+            reg_t hi = feed_bits(m, lo, 0, 64);
+            if (m->refin) {
+                reg_t tmp = reflect(hi, 64);
+                hi = reflect(lo, 64);
+                lo = tmp;
+            }
+            if (g->rust) {
+                emit("0x%016" PRIx64 "%016" PRIx64 ",\n", hi, lo);
+            } else {
+                emit("{ %s, %s },\n", hex(lo, 16), hex(hi, 16));
+            }
+        }
+        if (i) {
+            reg_t product = 0;
+            for (reg_t b = step; b; b >>= 1) {
+                if (b & 1) product ^= x;
+                x = feed_bits(m, x, 0, 1);
+            }
+            x = product;
+        }
+    }
+    emit(g->rust ? "];\n\n" : "};\n\n");
+}
+
+/*
+ * At offset i, a delay b reads ring[d+i-b]. For i < b the first copy
+ * supplies the previous group, otherwise the second supplies this group.
+ * The shortest delay must cover a full vector, even in the final drain.
+ */
+static void emit_mixed_vector(const struct gen *g, unsigned int d, unsigned int offset, bool drain)
+{
+    const struct fold_plan *f = &g->fold;
+
+    if (g->rust) {
+        emit("let v = mix(&bytes[i..], &ring[i..]);\n"
+             "ring[i..i + 32].copy_from_slice(&v);\n");
+        if (!drain) emit("ring[i + %u..i + %u].copy_from_slice(&v);\n", d, d + 32);
+        return;
+    }
+    emit("__m256i v%u = _mm256_loadu_si256((const void *)(p + i%s));\n",
+         offset, offset ? str(" + %u", offset) : "");
+    for (unsigned int j = 1; j < f->count; j++) {
+        unsigned int delta = d + offset - (f->taps[0] - f->taps[j]);
+        emit("v%u = _mm256_xor_si256(v%u, _mm256_loadu_si256((const void *)(ring + i + %u)));\n",
+             offset, offset, delta);
+    }
+    emit("_mm256_storeu_si256((void *)(ring + i + %u), v%u);\n", offset, offset);
+    if (!drain) emit("_mm256_storeu_si256((void *)(ring + i + %u), v%u);\n", d + offset, offset);
+}
+
+static void emit_mixed_rust_helpers(const struct gen *g, unsigned int d)
+{
+    const struct fold_plan *f = &g->fold;
+
+    emit_rust_block(g->m.refin);
+    emit("#[inline]\n"
+         "fn fold(x: u128, k: u128, data: u128) -> u128 {\n"
+             "// SAFETY: cfg requires PCLMULQDQ. Both types hold any 128 bits.\n"
+             "unsafe {\n"
+                 "let a = core::mem::transmute::<u128, __m128i>(x);\n"
+                 "let b = core::mem::transmute::<u128, __m128i>(k);\n"
+                 "let v = core::mem::transmute::<u128, __m128i>(data);\n"
+                 "let lo = _mm_clmulepi64_si128::<0x00>(a, b);\n"
+                 "let hi = _mm_clmulepi64_si128::<0x11>(a, b);\n"
+                 "// Keep the XOR in vector registers across iterations.\n"
+                 "let sum = _mm_xor_si128(_mm_xor_si128(lo, hi), v);\n"
+                 "core::mem::transmute::<__m128i, u128>(sum)\n"
+             "}\n"
+         "}\n\n"
+         "#[inline]\n"
+         "fn mix(bytes: &[u8], history: &[u8]) -> [u8; 32] {\n"
+             "let load = |s: &[u8]| {\n"
+                 "let b: [u8; 32] = s[..32].try_into().unwrap();\n"
+                 "// SAFETY: both types hold any 256 bits.\n"
+                 "unsafe { core::mem::transmute::<[u8; 32], __m256i>(b) }\n"
+             "};\n"
+             "// SAFETY: cfg requires AVX2. Both types hold any 256 bits.\n"
+             "unsafe {\n"
+                 "let mut v = load(bytes);\n");
+    for (unsigned int j = 1; j < f->count; j++) {
+        unsigned int delta = d - (f->taps[0] - f->taps[j]);
+        emit(    "v = _mm256_xor_si256(v, load(&history[%u..]));\n", delta);
+    }
+    emit(        "core::mem::transmute::<__m256i, [u8; 32]>(v)\n"
+             "}\n"
+         "}\n\n");
+}
+
+static void emit_mixed_stride(const struct gen *g, const char *offset)
+{
+    for (unsigned int i = 0; i < g->fold.lanes; i++) {
+        if (g->rust) {
+            emit("a%u = fold(a%u, k, block(&pre[%s%u..%s%u]));\n",
+                 i, i, offset, 16 * i, offset, 16 * (i + 1));
+        } else {
+            emit("a%u = ${name}_v128_fold(a%u, k, ${name}_v128_load(prefix + %u));\n", i, i, 16 * i);
+        }
+    }
+}
+
+/*
+ * One loop advances independent streams. CLMUL covers the prefix, XOR the
+ * suffix. Drain one extra group of input into the first half of the ring.
+ * Zeroing the second half discards feedback beyond the end of that group.
+ */
+static void emit_fold_mixed(const struct gen *g)
+{
+    const struct fold_plan *f = &g->fold;
+    unsigned int step = 32 * f->vectors;
+    unsigned int d = (f->taps[0] + step - 1) / step * step;
+    unsigned int lanes = f->lanes;
+    unsigned int stride = 16 * lanes;
+    unsigned int a = d / step * stride;
+    /* Only the reflected IEEE schedule has been tuned for a combined finish. */
+    bool combine = g->m.width == 32 && g->m.poly == 0x04c11db7 && g->m.refin;
+    const char *k = clmul_constants(g, stride * 8);
+
+    if (f->cutoff < stride + 2 * d + a || f->taps[0] - f->taps[1] < 32) {
+        fail("internal error: invalid mixed folding schedule");
+    }
+    if (combine && (stride != 96 || d != 320 || a != 480)) {
+        fail("internal error: invalid IEEE folding schedule");
+    }
+    emit_fold_info(g, 2 * d);
+    if (g->rust) emit_mixed_rust_helpers(g, d);
+    emit_mixed_powers(g, d);
+    if (g->rust) {
+        emit("let mut data = data;\n"
+             "let mut c = c;\n"
+             "while data.len() >= %u {\n"
+                 "// Advance the prefix by CLMUL and the suffix by XOR in parallel.\n"
+                 "let groups = ((data.len() - %u) / %u).min(255);\n", f->cutoff, stride + d, a + d);
+        if (combine) {
+            emit("// Fold whole strides into the prefix unless another full group remains.\n"
+                 "let rem = data.len() - 416 - groups * 800;\n"
+                 "let head = if rem < 800 { rem / 96 * 96 } else { 0 };\n"
+                 "let (prefix, rest) = data.split_at(96 + groups * 480 + head);\n");
+        } else {
+            emit("let (prefix, rest) = data.split_at(%u + groups * %u);\n", stride, a);
+        }
+        emit(    "let (suffix, rest) = rest.split_at(groups * %u);\n"
+                 "let (bytes, tail) = rest.split_at(%u);\n"
+                 "let mut ring = [0u8; %u];\n"
+                 "let k = %s;\n", d, d, 2 * d, k);
+    } else {
+        /* Amortise alignment over long updates with two XOR vectors per step. */
+        if (f->vectors == 2 && lanes % 2 == 0 && f->cutoff < 32768) {
+            emit("/* Fold 16 to 47 bytes to align both streams on a 32-byte boundary. */\n"
+                 "if (n >= 32768 && ((uintptr_t)p & 31)) {\n"
+                     "size_t lead = 16 + (-(uintptr_t)(p + 16) & 31);\n"
+                     "c = ${name}_clmul(c, p, lead);\n"
+                     "p += lead;\n"
+                     "n -= lead;\n"
+                 "}\n\n");
+        }
+        emit("while (n >= %u) {\n"
+                 "/* Advance the prefix by CLMUL and the suffix by XOR in parallel. */\n"
+                 "size_t groups = (n - %u) / %u;\n"
+                 "if (groups > 255) groups = 255;\n"
+                 "const uint8_t *prefix = p;\n"
+                 "uint8_t ring[%u] __attribute__((aligned(32)));\n"
+                 "/* The second copy only supplies bytes written in this group. */\n"
+                 "memset(ring, 0, %u);\n"
+                 "const __m128i k = %s;\n", f->cutoff, stride + d, a + d, 2 * d, d, k);
+    }
+    for (unsigned int i = 0; i < lanes; i++) {
+        if (g->rust) {
+            emit("let mut a%u = block(&prefix[%u..%u]);\n", i, 16 * i, 16 * (i + 1));
+        } else {
+            emit("__m128i a%u = ${name}_v128_load(prefix + %u);\n", i, 16 * i);
+        }
+    }
+    if (g->rust) {
+        emit(    "a0 ^= %s;\n\n", g->m.refin ? "c as u128" : "(c as u128) << 64");
+        if (combine) {
+            emit("let (first, rest_prefix) = prefix[96..].split_at(head);\n"
+                 "for pre in first.chunks_exact(96) {\n");
+            emit_mixed_stride(g, "");
+            emit("}\n"
+                 "let prefix = rest_prefix.chunks_exact(480);\n");
+        } else {
+            emit("let prefix = prefix[%u..].chunks_exact(%u);\n", stride, a);
+        }
+        emit(    "for (pre, bytes) in prefix.zip(suffix.chunks_exact(%u)) {\n"
+                     "for j in 0..%u {\n"
+                         "let i = j * %u;\n", d, d / step, step);
+    } else {
+        emit(    "a0 = _mm_xor_si128(a0, ${name}_v128_make(%s));\n"
+                 "prefix += %u;\n", g->m.refin ? "0, c" : "c, 0", stride);
+        if (combine) {
+            emit("n -= 416 + groups * 800;\n"
+                 "/* Fold whole strides into the prefix unless another full group remains. */\n"
+                 "while (n >= 96 && n < 800) {\n");
+            emit_mixed_stride(g, "");
+            emit(    "prefix += 96;\n"
+                     "n -= 96;\n"
+                 "}\n"
+                 "p = prefix + groups * 480;\n\n");
+        } else {
+            emit("p = prefix + groups * %u;\n"
+                 "n -= %u + groups * %u;\n\n", a, stride + d, a + d);
+        }
+        emit(    "for (size_t group = 0; group < groups; group++) {\n"
+                     "for (size_t i = 0; i < %u; i += %u) {\n", d, step);
+    }
+    for (unsigned int j = 0; j < f->vectors; j++) {
+        if (g->rust && j) emit("let i = i + 32;\n");
+        emit_mixed_vector(g, d, j * 32, false);
+    }
+    if (g->rust) emit("let pos = j * %u;\n", stride);
+    emit_mixed_stride(g, "pos + ");
+    if (g->rust) {
+        emit(        "}\n"
+                 "}\n\n"
+                 "// Move the prefix past the XOR stream in two base-16 steps.\n"
+                 "let mut z = a%u;\n", lanes - 1);
+    } else {
+        emit(            "prefix += %u;\n"
+                     "}\n"
+                     "p += %u;\n"
+                 "}\n\n"
+                 "/* Move the prefix past the XOR stream in two base-16 steps. */\n"
+                 "__m128i z = a%u;\n", stride, d, lanes - 1);
+    }
+    for (unsigned int i = 0; i + 1 < lanes; i++) {
+        const char *merge = clmul_constants(g, (lanes - 1 - i) * 128);
+        emit(g->rust ? "z = fold(a%u, %s, z);\n" :
+                       "z = _mm_xor_si128(z, ${name}_v128_advance(a%u, %s));\n", i, merge);
+    }
+    if (g->rust) {
+        emit(    "z = fold(z, POWERS[groups & 15], 0);\n"
+                 "if groups >= 16 {\n"
+                     "z = fold(z, POWERS[15 + (groups >> 4)], 0);\n"
+                 "}\n\n"
+                 "// Drain only the feedback from preceding groups.\n"
+                 "ring[%u..].fill(0);\n"
+                 "for i in (0..%u).step_by(32) {\n"
+                     "let v = mix(&bytes[i..], &ring[i..]);\n"
+                     "ring[i..i + 32].copy_from_slice(&v);\n"
+                 "}\n"
+                 "let first = block(&ring[..16]) ^ z;\n"
+                 "ring[..16].copy_from_slice(&first.to_%s_bytes());\n", d, d, g->m.refin ? "le" : "be");
+        if (combine) {
+            emit("let extra = if tail.len() < 96 { tail.len() } else { 0 };\n"
+                 "if extra != 0 {\n"
+                     "// Append the tail with a fixed-size copy, then restore the overlap.\n"
+                     "let saved: [u8; 96] = ring[224..320].try_into().unwrap();\n"
+                     "ring[224 + extra..320 + extra].copy_from_slice(&rest[224 + extra..320 + extra]);\n"
+                     "ring[224..320].copy_from_slice(&saved);\n"
+                 "}\n");
+        } else {
+            emit("let extra = if tail.len() < 16 { tail.len() } else { 0 };\n"
+                 "ring[%u..%u + extra].copy_from_slice(&tail[..extra]);\n", d, d);
+        }
+        emit(    "c = update_blocks(0, &ring[..%u + extra]).0;\n"
+                 "data = &tail[extra..];\n"
+             "}\n"
+             "if data.is_empty() {\n"
+                 "c\n"
+             "} else {\n"
+                 "update_blocks(c, data).0\n"
+             "}\n", d);
+    } else {
+        emit(    "z = ${name}_v128_advance(z, _mm_loadu_si128((const void *)powers[groups & 15]));\n"
+                 "if (groups >= 16) {\n"
+                     "z = ${name}_v128_advance(z, _mm_loadu_si128((const void *)powers[15 + (groups >> 4)]));\n"
+                 "}\n\n"
+                 "/* Drain only the feedback from preceding groups. */\n"
+                 "memset(ring + %u, 0, %u);\n"
+                 "for (size_t i = 0; i < %u; i += 32) {\n", d, d, d);
+        emit_mixed_vector(g, d, 0, true);
+        emit(    "}\n"
+                 "p += %u;\n"
+                 "z = _mm_xor_si128(z, ${name}_v128_load(ring));\n"
+                 "_mm_storeu_si128((void *)ring, %s);\n", d, g->m.refin ? "z" : str("${name}_v128_reverse(z)"));
+        if (combine) {
+            emit("if (n < 96) {\n"
+                     "/* Append the tail with a fixed-size copy, then restore the overlap. */\n"
+                     "uint8_t saved[96];\n"
+                     "memcpy(saved, ring + 224, 96);\n"
+                     "memcpy(ring + 224 + n, p + n - 96, 96);\n"
+                     "memcpy(ring + 224, saved, 96);\n"
+                     "_mm256_zeroupper();\n"
+                     "return ${name}_clmul(0, ring, 320 + n);\n"
+                 "}\n"
+                 "_mm256_zeroupper();\n");
+        } else {
+            emit("_mm256_zeroupper();\n"
+                 "if (n < 16) {\n"
+                     "memcpy(ring + %u, p, n);\n"
+                     "return ${name}_clmul(0, ring, %u + n);\n"
+                 "}\n", d, d);
+        }
+        emit(    "c = ${name}_clmul(0, ring, %u);\n"
+             "}\n"
+             "return ${name}_clmul(c, p, n);\n",
+             d);
+    }
+}
+
+/*
+ * A shift by one period leaves the CRC contribution of each byte unchanged.
+ * XOR complete periods together and reduce once with the original seed. For
+ * a partial last vector, overlapping stores write identical bytes. Copying
+ * a full period from the end before those stores keeps the suffix in place.
+ */
+static void emit_fold_period(const struct gen *g)
+{
+    unsigned int d = g->fold.period;
+    unsigned int vectors = (d + 31) / 32;
+
+    emit_fold_info(g, 2 * d);
+    if (g->rust) {
+        emit("let tail = data.len() %% %u;\n"
+             "let mut buf = [0u8; %u];\n"
+             "buf[tail..tail + %u].copy_from_slice(&data[data.len() - %u..]);\n"
+             "// SAFETY: AVX2 is enabled. Every 32-byte access fits in one stripe.\n"
+             "unsafe {\n", d, 2 * d, d, d);
+    } else {
+        emit("size_t tail = n %% %u;\n"
+             "uint8_t buf[%u];\n\n"
+             "memcpy(buf + tail, p + n - %u, %u);\n", d, 2 * d, d, d);
+    }
+    for (unsigned int i = 0; i < vectors; i++) {
+        emit(g->rust ? "let mut a%u = _mm256_setzero_si256();\n" :
+                       "__m256i a%u = _mm256_setzero_si256();\n", i);
+    }
+    emit(g->rust ? "for stripe in data.chunks_exact(%u) {\n" :
+                   "for (size_t i = 0; i < n - tail; i += %u) {\n", d);
+    for (unsigned int i = 0; i < vectors; i++) {
+        unsigned int off = i + 1 == vectors ? d - 32 : 32 * i;
+        emit(g->rust ? "a%u = _mm256_xor_si256(a%u, _mm256_loadu_si256(stripe.as_ptr().add(%u).cast()));\n" :
+                       "a%u = _mm256_xor_si256(a%u, _mm256_loadu_si256((const void *)(p + i + %u)));\n",
+             i, i, off);
+    }
+    emit("}\n");
+    for (unsigned int i = 0; i < vectors; i++) {
+        unsigned int off = i + 1 == vectors ? d - 32 : 32 * i;
+        emit(g->rust ? "_mm256_storeu_si256(buf.as_mut_ptr().add(%u).cast(), a%u);\n" :
+                       "_mm256_storeu_si256((void *)(buf + %u), a%u);\n", off, i);
+    }
+    if (g->rust) {
+        emit("}\n"
+             "update_blocks(c, &buf[..%u + tail]).0\n", d);
+    } else {
+        emit("_mm256_zeroupper();\n"
+             "return ${name}_clmul(c, buf, %u + tail);\n", d);
+    }
+}
+
+#define RUST_XOR "#[cfg(all(\n" \
+                 "\ttarget_arch = \"x86_64\",\n" \
+                 "\ttarget_feature = \"sse2\",\n" \
+                 "\ttarget_feature = \"pclmulqdq\",\n" \
+                 "\ttarget_feature = \"ssse3\",\n" \
+                 "\ttarget_feature = \"avx2\"\n" \
+                 "))]\n"
+
+static void emit_xor_fold(const struct gen *g)
+{
+    if (g->fold.kind == FOLD_NONE) return;
+    if (g->rust) {
+        emit(RUST_XOR
+             "fn xor_fold(c: u64, data: &[u8]) -> u64 {\n"
+                 "use core::arch::x86_64::*;\n\n");
+    } else {
+        emit("#if defined(__x86_64__) && defined(${NAME}_CLMUL)\n"
+             "#include <string.h>\n\n");
+        if (shrink_sparse(g)) {
+            /*
+             * GCC 15 merges integer XORs across the 16-vector loop and
+             * spills live vectors. VXORPS is bitwise and keeps the original
+             * dependency chains. The casts generate no instructions.
+             */
+            emit("__attribute__((target(\"avx2\")))\n"
+                 "static inline __m256i ${name}_v256_xor(__m256i a, __m256i b)\n"
+                 "{\n"
+                     "__m256 x = _mm256_castsi256_ps(a);\n"
+                     "__m256 y = _mm256_castsi256_ps(b);\n"
+                     "return _mm256_castps_si256(_mm256_xor_ps(x, y));\n"
+                 "}\n\n");
+        }
+        emit("__attribute__((target(\"avx2,pclmul,ssse3\"), noinline))\n"
+             "static uint64_t ${name}_xor_fold(uint64_t c, const uint8_t *p, size_t n)\n"
+             "{\n");
+    }
+    switch (g->fold.kind) {
+    case FOLD_PERIOD: emit_fold_period(g); break;
+    case FOLD_SPARSE: emit_fold_sparse(g); break;
+    case FOLD_MIXED: emit_fold_mixed(g); break;
+    case FOLD_NONE: break;
+    }
+    emit(g->rust ? "}\n\n" : "}\n#endif\n\n");
 }
 
 static void emit_rust_update(const struct gen *g)
 {
-    bool wide = g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL;
+    bool wide = g->algo == ALGO_INTERLEAVED || uses_clmul(g);
     bool right = g->m.refin;
     const char *endian = right ? "le" : "be";
     unsigned int t = g->tbits;
 
+    bool clmul = uses_clmul(g);
+
+    if (clmul) {
+        emit_rust_clmul(g);
+        emit_xor_fold(g);
+        emit(RUST_NO_CLMUL
+             "fn update_blocks(mut c: u64, data: &[u8]) -> (u64, &[u8]) {\n");
+    }
     if (wide) {
         emit("#[inline]\n"
              "fn load(bytes: &[u8]) -> u64 {\n"
-             "u64::from_%s_bytes(bytes.try_into().unwrap())\n"
+                 "u64::from_%s_bytes(bytes.try_into().unwrap())\n"
              "}\n\n", endian);
         emit_rust_word(g, 8, 0);
-        if (g->interleave > 1) {
-            if (rust_skip_only_in_fallback(g)) emit(RUST_NO_CLMUL);
-            emit_rust_word(g, 8, 8);
+        if (g->interleave > 1) emit_rust_word(g, 8, 8);
+        if (clmul) {
+            emit_rust_interleaved(g);
+            emit(    "(c, words.remainder())\n"
+                 "}\n\n");
         }
-        if (g->algo == ALGO_CLMUL) emit_rust_clmul(g);
     } else if (g->algo == ALGO_WORD) {
         emit_rust_word(g, 4, 0);
     }
     emit("/// Add a slice to the running state.\n"
          "pub fn update(mut crc: ${type}, data: &[u8]) -> ${type} {\n");
     if (wide) {
-        emit("let mut c = %s;\n", t == 64 ? "crc" :
-             right ? "crc as u64" : str("(crc as u64) << %u", 64 - t));
-        if (g->algo == ALGO_CLMUL) {
-            emit(RUST_CLMUL
-                 "let data = if data.len() >= %u {\n"
-                 "let (blocks, tail) = data.split_at(data.len() & !15);\n"
-                 "c = fold(c, blocks);\n"
-                 "tail\n"
+        if (clmul) {
+            emit("const MIN_BLOCK: usize = if cfg!(" RUST_FEATURES ") {\n"
+                     "4\n"
                  "} else {\n"
-                 "data\n"
-                 "};\n", CLMUL_CUTOFF);
+                     "8\n"
+                 "};\n"
+                 "let data = if data.len() >= MIN_BLOCK {\n");
         }
-        emit_rust_interleaved(g);
-        emit("crc = %s;\n", t == 64 ? "c" :
-             right ? str("c as ${type}") : str("(c >> %u) as ${type}", 64 - t));
+        emit(        "let %sc = %s;\n", clmul ? "" : "mut ", t == 64 ? "crc" :
+                     right ? "crc as u64" : str("(crc as u64) << %u", 64 - t));
+        if (clmul) {
+            if (g->fold.kind != FOLD_NONE) {
+                emit(    RUST_XOR
+                         "if data.len() >= %u {\n"
+                             "let folded = xor_fold(c, data);\n"
+                             "return %s;\n"
+                         "}\n", g->fold.cutoff, t == 64 ? "folded" :
+                     right ? str("folded as ${type}") : str("(folded >> %u) as ${type}", 64 - t));
+            }
+            emit(    "let (c, rest) = update_blocks(c, data);\n");
+        } else {
+            emit_rust_interleaved(g);
+        }
+        emit(        "crc = %s;\n", t == 64 ? "c" :
+                     right ? str("c as ${type}") : str("(c >> %u) as ${type}", 64 - t));
+        if (clmul) {
+            emit(    "rest\n"
+                 "} else {\n"
+                     "data\n"
+                 "};\n");
+        }
     } else if (g->algo == ALGO_WORD) {
         emit("let mut words = data.chunks_exact(4);\n"
              "for bytes in &mut words {\n"
-             "let x = u32::from_%s_bytes(bytes.try_into().unwrap());\n", endian);
+                 "let x = u32::from_%s_bytes(bytes.try_into().unwrap());\n", endian);
         if (t == 64) {
             emit("crc = (crc %s 32) ^ word(x ^ %s);\n", right ? ">>" : "<<",
                  right ? "crc as u32" : "(crc >> 32) as u32");
@@ -1989,11 +3447,11 @@ static void emit_rust_update(const struct gen *g)
         }
         emit("}\n");
     }
-    emit("for &byte in %s {\n"
-         "crc = next(crc, byte);\n"
-         "}\n"
-         "crc\n"
-         "}\n\n", wide || g->algo == ALGO_WORD ? "words.remainder()" : "data");
+    emit(    "for &byte in %s {\n"
+                 "crc = next(crc, byte);\n"
+             "}\n"
+             "crc\n"
+         "}\n\n", (wide && !clmul) || g->algo == ALGO_WORD ? "words.remainder()" : "data");
 }
 
 static void emit_rust(const struct gen *g)
@@ -2004,13 +3462,13 @@ static void emit_rust(const struct gen *g)
     emit_header_comment(g);
     if (table_size(g)) {
         unsigned int parts = table_layout(g).parts;
-        emit_table_parts(g, 0, parts > 8 ? 8 : parts);
+        emit_table_parts(g, 0, uses_clmul(g) ? 1 : parts > 8 ? 8 : parts);
         emit("\n");
     }
     emit("/// Start a new calculation.\n"
          "#[inline]\n"
          "pub const fn init() -> ${type} {\n"
-         "%s\n"
+             "%s\n"
          "}\n\n", rconst(g, init_register(g)));
     emit_rust_next(g);
     emit_rust_update(g);
@@ -2023,34 +3481,35 @@ static void emit_rust(const struct gen *g)
     emit("/// Convert the running state to a CRC.\n"
          "#[inline]\n"
          "pub const fn finalize(crc: ${type}) -> ${type} {\n"
-         "%s\n"
+             "%s\n"
          "}\n\n"
          "/// Calculate the CRC of a complete slice.\n"
          "#[inline]\n"
          "pub fn calc(data: &[u8]) -> ${type} {\n"
-         "finalize(update(init(), data))\n"
+             "finalize(update(init(), data))\n"
          "}\n", result);
     if (g->test) {
         emit("\n#[cfg(test)]\n"
              "mod tests {\n"
-             "use super::*;\n\n");
+                 "use super::*;\n\n");
         emit_test_vectors(g);
-        emit("#[test]\n"
-             "fn reference_vectors() {\n"
-             "assert_eq!(calc(b\"123456789\"), %s);\n"
-             "for (offset, row) in EXPECTED.iter().enumerate() {\n"
-             "for (len, &want) in row.iter().enumerate() {\n"
-             "let data = &DATA[offset..offset + len];\n"
-             "assert_eq!(calc(data), want, \"offset {offset}, len {len}\");\n"
-             "assert_eq!(finalize(data.iter().copied().fold(init(), next)), want);\n"
-             "for cut in 0..=len {\n"
-             "let (a, b) = data.split_at(cut);\n"
-             "let state = update(init(), a);\n"
-             "assert_eq!(finalize(update(state, b)), want, \"cut {cut}, len {len}\");\n"
-             "}\n"
-             "}\n"
-             "}\n"
-             "}\n"
+        emit_fold_test(g);
+        emit(    "#[test]\n"
+                 "fn reference_vectors() {\n"
+                     "assert_eq!(calc(b\"123456789\"), %s);\n"
+                     "for (offset, row) in EXPECTED.iter().enumerate() {\n"
+                         "for (len, &want) in row.iter().enumerate() {\n"
+                             "let data = &DATA[offset..offset + len];\n"
+                             "assert_eq!(calc(data), want, \"offset {offset}, len {len}\");\n"
+                             "assert_eq!(finalize(data.iter().copied().fold(init(), next)), want);\n"
+                             "for cut in 0..=len {\n"
+                                 "let (a, b) = data.split_at(cut);\n"
+                                 "let state = update(init(), a);\n"
+                                 "assert_eq!(finalize(update(state, b)), want, \"cut {cut}, len {len}\");\n"
+                             "}\n"
+                         "}\n"
+                     "}\n"
+                 "}\n"
              "}\n", hex(crc_check(m), (m->width + 3) / 4));
     }
 }
@@ -2120,7 +3579,7 @@ static void help(void)
            "      --language=LANG   c (default, also c99) or rust (one no_std module)\n"
            "  -a, --algorithm=ALGO  algorithm, see below (default byte)\n"
            "      --interleave=N    CRCs calculated at once by the interleaved\n"
-           "                        algorithm, also used by clmul, 1-8 (default 4)\n"
+           "                        algorithm or fallback, 1-8 (default 4)\n"
            "      --name=NAME       C symbol prefix and output file stem (default crc)\n"
            "      --crc-type=TYPE   C only: unsigned CRC type at least as wide\n"
            "                        as the default, the smallest uintN_t that fits\n"
@@ -2139,12 +3598,12 @@ static void help(void)
         printf("  %-12s %s\n", algorithms[i].name, algorithms[i].description);
     }
     printf("\n"
-           "  Rust clmul uses compile-time CPU features (x86-64 pclmulqdq or ARM64 aes).\n"
-           "  clmul is the fastest on x86-64 and 64-bit ARM, and interleaved on other\n"
-           "  out-of-order 64-bit CPUs. On 32-bit and in-order CPUs, word or byte\n"
-           "  suits better: they cannot run many lookups at once, and the 64-bit\n"
-           "  arithmetic and larger table cost more. Use bitwise, nibble or nibble2\n"
-           "  where memory is tight.\n\n");
+           "  Rust selects clmul at compile time (x86-64 pclmulqdq or ARM64 aes).\n"
+           "  For longer inputs, try xor-fold on x86-64 with AVX2, SSSE3 and PCLMULQDQ.\n"
+           "  For updates of 4 bytes or more, try clmul with hardware acceleration.\n"
+           "  On other out-of-order 64-bit CPUs, try interleaved.\n"
+           "  On 32-bit and in-order CPUs, try word or byte. Use bitwise, nibble or\n"
+           "  nibble2 where memory is tight.\n\n");
     printf("Examples:\n"
            "  %s --model=CRC-32 --algorithm=word\n"
            "  %s --width=16 --poly=0x1021 --init=0xffff --name=crc16\n"
@@ -2699,7 +4158,7 @@ static const char *make_command(const struct gen *g, const struct options *o)
     for (i = 0; i < ALGORITHM_COUNT; i++) {
         if (algorithms[i].algo == g->algo) {
             words[count++] = str("--algorithm=%s", algorithms[i].name);
-            if (g->algo == ALGO_INTERLEAVED || g->algo == ALGO_CLMUL) {
+            if (g->algo == ALGO_INTERLEAVED || uses_clmul(g)) {
                 words[count++] = str("--interleave=%u", g->interleave);
             }
         }
@@ -2772,8 +4231,11 @@ int main(int argc, char *argv[])
     current = &g;
     g.m = make_model(&o);
     g.algo = o.algo;
-    if (o.interleave && g.algo != ALGO_INTERLEAVED && g.algo != ALGO_CLMUL) {
-        usage_error("--interleave is only for the interleaved and clmul algorithms");
+    if (g.algo == ALGO_XOR_FOLD) {
+        g.fold = select_fold(&g.m);
+    }
+    if (o.interleave && g.algo != ALGO_INTERLEAVED && !uses_clmul(&g)) {
+        usage_error("--interleave is only for interleaved, clmul and xor-fold");
     }
     g.interleave = o.interleave ? o.interleave : DEFAULT_INTERLEAVE;
     g.name = o.name;
