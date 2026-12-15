@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$AUTOPKGTEST_TMP"
+universal_crc --self-check
+universal_crc -m CRC-32 -a xor-fold --test -o .
+cc -std=c99 -O2 crc.c crc_test.c -o check
+./check

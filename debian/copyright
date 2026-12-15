@@ -1,0 +1,28 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: universal_crc
+Upstream-Contact: Danjel McGougan <danjel@mcgougan.se>
+Source: https://github.com/dmcgougan/universal_crc
+Comment: The generator's license does not apply to the code it generates.
+ Upstream permits use, copying, modification and distribution of the
+ generated files for any purpose without conditions.
+
+Files: *
+Copyright: 2011-2026 Danjel McGougan <danjel@mcgougan.se>
+License: GPL-3
+
+Files: debian/*
+Copyright: 2026 Danjel McGougan <danjel@mcgougan.se>
+License: GPL-3
+
+License: GPL-3
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 3 of the License.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ GNU General Public License for more details.
+ .
+ On Debian systems, the full text of the GNU General Public License
+ version 3 is available in /usr/share/common-licenses/GPL-3.

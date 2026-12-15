@@ -1,0 +1,5 @@
+Tests: generate-c
+Depends: @, build-essential
+
+Tests: generate-rust
+Depends: @, rustc, gcc, libc-dev

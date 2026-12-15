@@ -1,0 +1,6 @@
+Version: 5
+
+Template: Github
+Owner: dmcgougan
+Project: universal_crc
+Download-Url-Mangle: s%api.github.com/repos/([^/]+/[^/]+)/git/refs/tags/(.*)%github.com/$1/archive/refs/tags/$2.tar.gz%

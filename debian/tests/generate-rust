@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$AUTOPKGTEST_TMP"
+universal_crc --language=rust -m CRC-64/XZ -a clmul --test -o .
+rustc --edition=2021 --test crc.rs -o check
+./check

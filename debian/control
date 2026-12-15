@@ -1,0 +1,20 @@
+Source: universal-crc
+Section: devel
+Maintainer: Danjel McGougan <danjel@mcgougan.se>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.4
+Homepage: https://www.mcgougan.se/universal_crc
+
+Package: universal-crc
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: CRC code generator for C99 and Rust
+ universal_crc generates standalone implementations of cyclic redundancy
+ checks (CRCs) for widths from 1 to 64 bits. Choose from 112 named models
+ or specify custom parameters. Generated Rust modules work without the
+ standard library.
+ .
+ Eight algorithms trade code size and table space for speed. The fastest
+ variants can use carry-less multiplication on x86-64 and ARM64, with a
+ portable fallback. The generator can also emit tests that compare the
+ generated code with reference results.
