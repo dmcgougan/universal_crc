@@ -1,0 +1,420 @@
+.TH UNIVERSAL_CRC 1 "December 2026" "universal_crc" "User Commands"
+.SH NAME
+universal_crc \- generate portable C99 or Rust code for a cyclic redundancy check
+.SH SYNOPSIS
+.B universal_crc
+.RI [ option ]...
+.RI [ key=value ]...
+.SH DESCRIPTION
+Select a catalogue model or supply a width and polynomial.
+Explicit parameters override model values in any argument order.
+Without a model, the initial register and final XOR default to zero and
+both reflection flags default to false.
+.PP
+By default, the generator writes a single C file to standard output.
+With the default prefix, the C API provides
+.B crc_calc()
+for a complete buffer and
+.BR crc_init (),
+.BR crc_update ()
+and
+.BR crc_final ()
+for streaming data.
+Use
+.B crc_next()
+to add one byte.
+.SH CRC PARAMETERS
+Hexadecimal values accept an optional 0x prefix.
+Boolean values are true, yes or 1 and false, no or 0.
+A reflection flag given without a value means true.
+.TP
+.BI "\-m, \-\-model=" name
+Start from a catalogue name or alias, such as CRC-32.
+.TP
+.BI "\-w, \-\-width=" bits
+Set the register width from 1 to 64 bits.
+.TP
+.BI "\-p, \-\-poly=" hex
+Set the polynomial in normal form, omitting the highest term.
+.TP
+.BI "\-i, \-\-init=" hex
+Set the initial register value.
+.TP
+.BI "\-\-augmented\-init=" hex
+Convert the initial register of the augmented algorithm to a direct initial
+value. Mutually exclusive with
+.BR \-\-init .
+.TP
+.BR \-\-refin [= BOOL ]
+Read each input byte least significant bit first.
+.TP
+.BR \-\-refout [= BOOL ]
+Reflect the register before the final XOR.
+.TP
+.BI "\-x, \-\-xorout=" hex
+XOR this value into the result.
+.SS Catalogue entries
+The generator also accepts
+.I key=value
+arguments for width, poly, init, refin, refout, xorout, check, residue
+and name. It verifies check (the CRC of the ASCII string 123456789)
+and residue when supplied. It ignores the catalogue name field.
+.SH CODE GENERATION
+.TP
+.BI "\-\-language=" lang
+Choose c (default, also c99) or rust.
+Rust output is a single module for edition 2021 or later.
+Table lookups in const fn require rustc 1.83 or later.
+It uses only core and works in no_std crates.
+Use calc for a byte slice, or init, update, next and finalize for streaming.
+The register and table use the smallest unsigned integer type that fits.
+.TP
+.BI "\-a, \-\-algorithm=" algorithm
+Choose an algorithm from the list below. The default is byte.
+.TP
+.BI "\-\-tune=" cpu
+Select generic (default) or cortex\-a76.
+From 2048 bytes per update, cortex\-a76 widens the ARM64 PMULL loop
+in clmul and in xor\-fold without a NEON XOR schedule.
+Reflected CRC\-64 uses nine lanes in C and twelve in Rust.
+Non\-reflected CRC\-64 uses ten in both languages.
+Narrower reflected CRCs use seven.
+Dedicated CRC32 paths and other architectures are unchanged.
+The extra code can slow short updates.
+Tuning does not enable instructions or detect the CPU model.
+The generated Algorithm comment says generic when tuning has no effect.
+In that case the output is identical to omitting the option.
+.TP
+.BI "\-\-max\-vector\-bits=" n
+Limit explicit vector widths in clmul and xor\-fold to 128, 256 or 512
+bits (default). On x86-64, 256 omits 512-bit kernels and keeps AVX2 XOR
+folding. At 128 only the 128-bit CLMUL path remains on x86-64.
+ARM64 and compiler auto-vectorisation are unaffected.
+.TP
+.BI "\-\-interleave=" n
+Calculate 1 to 8 CRCs in parallel in the interleaved algorithm
+and the table fallback for clmul and xor\-fold. The default is 4.
+.TP
+.BI "\-\-name=" name
+Set the file name stem. In C this also sets the function and table prefix.
+In Rust the module provides the namespace.
+Use a C identifier starting with a letter, at most 40 characters long.
+The default is crc.
+.TP
+.BI "\-\-crc\-type=" type
+In C, use an unsigned type at least as wide as the default,
+the smallest uintN_t that fits the register.
+.TP
+.BI "\-\-table\-type=" type
+In C, set the table entry type under the same width and signedness rules.
+Defaults to the CRC type.
+.TP
+.BI "\-o, \-\-output=" dir
+Write NAME.h and NAME.c or NAME.rs in an existing directory.
+Files with matching names are overwritten.
+.TP
+.B \-\-cpu\-detect
+By default, generated C checks CPU features at run time on x86-64 with
+GCC or Clang. On little-endian ARM64 with NEON it uses compile-time
+support or a Clang 19 or later runtime check with compiler-rt or
+libgcc from GCC 14 or later. Rust uses compile-time features by default.
+For clmul and xor\-fold, this option replaces all automatic runtime checks
+with an application function. Supply a binding for each generated module.
+.IP
+In C, link a definition of
+.B uint8_t crc_cpu_detect(void)
+or define the function-like macro
+.B UC_CPU_DETECT()
+when compiling the generated source. Return the bitwise OR of
+UC_CPU_PCLMULQDQ (1), UC_CPU_SSSE3 (2), UC_CPU_AVX2 (4),
+UC_CPU_VPCLMULQDQ (32) and UC_CPU_AVX512BW (64) as applicable
+on x86-64. On ARM64, report UC_CPU_AES_PMULL (8) for both AES and PMULL
+and UC_CPU_CRC32 (16) independently for CRC32 and CRC32C instructions.
+The macro takes precedence over the function and can serve multiple CRCs.
+With
+.B \-\-name=packet
+the function becomes packet_cpu_detect. The macro and flag names stay the same.
+.IP
+In Rust, implement the unsafe trait
+.B crc::CpuDetect
+for
+.B crc::Cpu
+in the same crate as the module, even on targets that never call it.
+The method
+.B fn cpu_detect() \-> u8
+uses crc::CPU_PCLMULQDQ, crc::CPU_SSSE3, crc::CPU_AVX2,
+crc::CPU_VPCLMULQDQ, crc::CPU_AVX512BW, crc::CPU_AES_PMULL and
+crc::CPU_CRC32 with the same values. AVX-512BW includes AVX-512F.
+Check OS support for ZMM and mask registers as well.
+Build tests through the client.
+.IP
+Both languages use the same bit assignments across versions.
+Each implementation ignores unknown bits, so a shared detector can
+also report flags from newer versions.
+In Rust, provide one trait implementation per generated module.
+.IP
+Report only named features permitted and usable by every caller for
+the life of the program, including all prerequisites and OS register
+support. A false positive can cause an illegal instruction or undefined
+behaviour. Return zero if unsure. The result adds to compile-time
+guarantees and cannot disable them.
+.IP
+Updates and accelerated combine calls share a cached mask per module.
+Concurrent first calls must return the same mask. Keep the detector
+thread-safe, ready before use and independent of CRC calls.
+Updates shorter than four bytes skip detection.
+Runtime detection requires compiler support, lock-free byte atomics and
+either x86-64 with SSE2 or little-endian ARM64 with NEON.
+For generic ARM64 targets, the C hook enables PMULL and CRC32 with GCC 13 or later
+or Clang 19 or later.
+.TP
+.BI \-\-fixed\-size= N
+Add functions for records of exactly
+.I N
+bytes. Repeat for up to 16 distinct lengths from 1 to 65535.
+Duplicates are ignored. All algorithms support this option.
+For example,
+.B \-\-fixed\-size=60
+adds
+.B <name>_update_60(crc, data)
+and
+.B <name>_calc_60(data)
+in C, or
+.B update_60(crc, data)
+and
+.B calc_60(data)
+in Rust.
+The C pointer must provide at least 60 readable bytes.
+Rust takes a reference to a 60-byte array.
+.IP
+Fixed and ordinary updates use the same running state.
+Specialized functions can save time at the cost of code size.
+For example, on x86-64 or ARM64 with carry-less multiplication,
+.B clmul
+and
+.B xor\-fold
+can use three multiplications for fixed CRC-32 updates of 9 to 12 bytes.
+Dedicated ARM64 CRC32 instructions take priority where applicable.
+For fixed sizes from 4 to 64 bytes, the generated C uses these instructions
+without a loop or length checks.
+Sizes without a specialization use inline calls to the existing functions.
+.TP
+.B \-\-combine
+Generate
+.B <name>_combine()
+in C and
+.B combine()
+in Rust.
+Return the CRC of A followed by B from the finished CRCs of the two blocks
+computed independently with the same parameters.
+Pass the byte length of B as a 64-bit unsigned integer.
+All algorithms support this option.
+For widths above one bit with matching reflection flags, clmul and xor-fold
+can accelerate combination using 64 additional constants.
+.TP
+.B \-\-test
+Include tests comparing the generated code with reference results.
+Rust tests are inline. For C with
+.BR \-o ,
+write it to NAME_test.c.
+C tests omit individual fixed-size and long XOR-fold checks if their buffer exceeds
+.BR PTRDIFF_MAX .
+.SH ALGORITHMS
+.TP
+.B bitwise
+Process one bit at a time without a table.
+.TP
+.B nibble
+Process four bits at a time using a 16-entry table.
+.TP
+.B xor\-shift
+Process four or eight bytes at a time without a table.
+The generator searches for a short sequence of shifts and XORs for the
+selected polynomial. For CRC widths up to 32 bits, the compiler selects
+an extra loop by pointer width when available.
+On 64-bit targets, updates of at least 16 bytes use eight-byte steps.
+On other targets, some polynomials allow a shorter sequence for all
+but the last full word.
+Try it on 32-bit or 64-bit CPUs for updates of
+four or more bytes. Even one byte takes a full reduction.
+On 8-bit or 16-bit CPUs, the 32-bit shifts can be expensive.
+Consider
+.BR bitwise ,
+.B nibble
+or
+.BR byte .
+.TP
+.B byte, word
+Process one or four bytes at a time using 256 or 1024 entries respectively.
+Good choices for 32-bit and in-order processors.
+.TP
+.B interleaved
+Process 64-bit words in parallel on out-of-order processors.
+The C implementation packs a tail of 4 to 7 bytes into one zero-padded word.
+Uses 4096 entries, or 2048 with
+.BR \-\-interleave=1 .
+.TP
+.B clmul
+Use carry-less multiplication on supported x86-64 and ARM64 targets.
+Updates shorter than 4 bytes use only the first 256 table entries.
+From 4 bytes, the general hardware path uses Barrett reduction without CRC
+table lookups, folding longer inputs first. Without acceleration, C uses the
+interleaved algorithm from 4 bytes and Rust from 8 bytes.
+The C table has 4096 entries, or 2048 with
+.BR \-\-interleave=1 .
+A 4096-entry CRC-64 table takes 32 KiB. For smaller object limits use
+.B \-\-interleave=1
+or a smaller table algorithm.
+On x86-64, updates of at least 256 bytes can use 512-bit vectors with
+PCLMULQDQ, SSSE3, AVX2, VPCLMULQDQ and AVX-512BW.
+The generated header lists separate XOR folding cutoffs where applicable.
+C includes the wide path with GCC 11+ or Clang 12+ unless compiled with
+.BR \-DCRC_NO_AVX512 .
+Compiling this path in Rust requires rustc 1.89+.
+Use
+.B \-C target\-feature=+pclmulqdq,+ssse3,+avx2,+vpclmulqdq,+avx512f,+avx512bw
+or application detection. With application detection on x86-64, use
+.B \-\-max\-vector\-bits=256
+for older Rust compilers.
+.IP
+On ARM64 the accelerated C code requires little-endian mode and NEON.
+For width 32 and polynomial 0x04c11db7 or 0x1edc6f41 in either bit order,
+both clmul and xor\-fold use ARM64 CRC32 instructions when available.
+For non-reflected input this requires GCC 11.4, 12.2, 13 or later, or Clang 4 or later.
+From 960 bytes, they process each 240-byte stripe with PMULL and CRC32
+in parallel if both are available. Compile C with
+.B \-DCRC_NO_CRC32
+to disable just the CRC32 instructions.
+To force the table fallback and bypass the detector, compile with
+.BR \-DCRC_NO_CLMUL .
+If you set
+.BR \-\-name ,
+replace CRC with the upper-case prefix. For example,
+.B \-\-name=crc32
+gives
+.BR \-DCRC32_NO_CLMUL .
+.IP
+Rust selects acceleration at compile time by default. Enable
+.B \-C target\-feature=+pclmulqdq
+on x86-64 or
+.B \-C target\-feature=+aes
+on ARM64 only for CPUs that support it.
+On little-endian ARM64, enable CRC32 with
+.B \-C target\-feature=+crc
+or both with
+.BR \-C\ target\-feature=+aes,+crc .
+On x86-64, use
+.B \-C target\-feature=+pclmulqdq,+ssse3
+when available to speed up partial blocks and, for non-reflected CRCs
+wider than 8 bits, byte reversal.
+Rust builds that guarantee carry-less multiplication at compile time
+need only the first 256 entries. Generic builds with
+.B \-\-cpu\-detect
+retain the full table.
+.TP
+.B xor\-fold
+Use XOR folding for long updates on little-endian ARM64 with NEON and PMULL
+or on x86-64 with AVX2, SSSE3 and PCLMULQDQ.
+On ARM64, fold by XOR for byte periods up to 512 or four-term relations
+spanning up to 31 vectors of 16 bytes. Finish with PMULL.
+CRC-32/ISO-HDLC and CRC-32C keep the ARM64 clmul path.
+.IP
+On x86-64 with 512-bit CLMUL, CRC-32 (0x04c11db7) and CRC-32C (0x1edc6f41)
+switch from CLMUL to 512-bit XOR folding at 24 KiB per update.
+CRC-16 polynomials 0x8005 and 0x1021 switch from AVX2 to 512-bit XOR
+folding at 16 KiB, and 0x8bb7 and 0x1dcf at 8 KiB.
+For other polynomials, wide CLMUL takes priority over mixed AVX2 loops
+such as CRC-64/XZ. Periodic and sparse AVX2 folds keep their thresholds.
+.IP
+On the AVX2 path, additional folds are available.
+The generator selects a fold from the width and polynomial, including for
+custom CRCs. For dense polynomials it can search for offsets that let
+it process separate parts of the input with XOR and CLMUL in parallel.
+When matching four groups of offsets, it favours fewer XORs, then a shorter
+span. The bounded search runs only during generation.
+For reflected CRC-32 with polynomial 0x04c11db7, the final partial stride
+shares the XOR result's CLMUL reduction.
+The generated header gives the minimum size per update for each supported fold.
+Shorter updates, unsupported CPUs and polynomials without a suitable fold use
+.B clmul
+and its fallbacks. XOR folding costs extra code and stack space.
+.IP
+By default, C uses the same feature checks as clmul and checks AVX2 on x86-64.
+For Rust, use
+.B \-\-cpu\-detect
+or enable
+.B \-C target\-feature=+pclmulqdq,+ssse3,+avx2
+on x86-64 or
+.B \-C target\-feature=+aes
+on ARM64 only if every target CPU supports these features.
+.SH OTHER OPTIONS
+.TP
+.B \-\-list\-models
+List catalogue models, parameters and aliases.
+.TP
+.B \-\-self\-check
+Verify the built-in models.
+.TP
+.B \-h, \-\-help
+Show usage and options.
+.TP
+.B \-V, \-\-version
+Show version and licence information.
+.SH EXAMPLES
+Generate, compile and test CRC-32 in a new directory.
+.PP
+.nf
+mkdir example
+universal_crc \-m CRC\-32 \-a clmul \-\-test \-o example
+cc \-O2 \-o crc_test example/crc.c example/crc_test.c
+\&./crc_test
+.fi
+.PP
+Test the C detection hook with a provider that adds no features.
+.PP
+.nf
+universal_crc \-m CRC\-32 \-a clmul \-\-cpu\-detect \-\-test \-o .
+cat > cpu_detect.c <<'EOF'
+#include "crc.h"
+uint8_t crc_cpu_detect(void) { return 0; }
+EOF
+cc \-std=c99 \-O2 crc.c crc_test.c cpu_detect.c \-o crc_test
+\&./crc_test
+.fi
+.PP
+Generate and test a Rust module in the current directory.
+.PP
+.nf
+universal_crc \-\-language=rust \-m CRC\-32 \-\-test \-o .
+rustc \-\-edition=2021 \-\-test crc.rs \-o crc_test
+\&./crc_test
+.fi
+.PP
+Generate CRC-16/MODBUS and verify the check value.
+.PP
+.nf
+universal_crc width=16 poly=8005 init=ffff \e
+    refin=true refout=true check=4b37 > modbus.c
+.fi
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Generation, verification or I/O error.
+.TP
+.B 2
+Invalid arguments.
+.SH LICENCE
+The generator is licensed under GNU GPL version 3 only.
+Generated code may be used, copied, modified and distributed for any
+purpose without conditions.
+.SH AUTHOR
+Danjel McGougan <danjel@mcgougan.se>
+.SH SEE ALSO
+Online generator: https://www.mcgougan.se/universal_crc
+.br
+Source: https://github.com/dmcgougan/universal_crc
+.br
+CRC catalogue: https://reveng.sourceforge.io/crc\-catalogue/

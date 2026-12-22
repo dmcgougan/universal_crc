@@ -25,10 +25,13 @@ CC=${CC:-cc}
 rm -rf "$out"
 mkdir -p "$out"
 
-clang --target=wasm32-wasi -Oz -flto -Wl,--strip-all -o "$out/universal_crc.wasm" universal_crc.c
+source_file="$out/universal_crc.c"
+sh src/amalgamate.sh > "$source_file.tmp"
+mv "$source_file.tmp" "$source_file"
+clang --target=wasm32-wasi -Oz -flto -Wl,--strip-all -o "$out/universal_crc.wasm" "$source_file"
 
 # The version and help text come from the tool itself
-$CC -std=c99 -O2 -o "$out/universal_crc" universal_crc.c
+$CC -std=c99 -O2 -o "$out/universal_crc" "$source_file"
 version=$("$out/universal_crc" --version | sed -n '1s/^universal_crc //p')
 "$out/universal_crc" --help | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' > "$out/help.txt"
 rm "$out/universal_crc"
@@ -48,7 +51,7 @@ rm "$out/universal_crc"
     printf '];\n'
     cat web/chart.js web/performance.js web/usage.js
 } > "$out/module.js"
-assets=$(cat "$out/module.js" web/app.js web/wasi.js "$out/universal_crc.wasm" universal_crc.c | cksum | awk '{print $1}')
+assets=$(cat "$out/module.js" web/app.js web/wasi.js "$out/universal_crc.wasm" "$source_file" | cksum | awk '{print $1}')
 mv "$out/module.js" "$out/app.js"
 sed "s/@ASSETS@/$assets/g" web/app.js >> "$out/app.js"
 
@@ -75,6 +78,6 @@ awk -v version="$version" -v help="$out/help.txt" -v preview="$preview" -v asset
     }' web/index.html > "$out/index.html"
 rm "$out/help.txt"
 
-cp web/wasi.js universal_crc.c "$out/"
+cp web/wasi.js "$out/"
 echo "Built universal_crc $version${preview:+ as a preview} in $out:"
 ls -l "$out"

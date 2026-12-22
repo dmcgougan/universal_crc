@@ -1,5 +1,5 @@
 // Plot measurements at their actual update sizes on a logarithmic axis.
-export function drawChart(host, sizes, series, cutoff, selected, onSelect) {
+export function drawChart(host, sizes, series, cutoff, selected, rateUnit, onSelect) {
     const width = Math.max(host.clientWidth, 240);
 
     const left = 42, right = width - 27;
@@ -34,7 +34,7 @@ export function drawChart(host, sizes, series, cutoff, selected, onSelect) {
         add('text', { x, y, fill, 'text-anchor': anchor }).textContent = text;
     }
 
-    label(0, 17, 'GB/s', 'start');
+    label(0, 17, rateUnit, 'start');
     for (let i = 0; i <= ticks; i++) {
         const row = y(i * step);
         add('line', { x1: left, x2: right, y1: row, y2: row, stroke: 'var(--border)' });
@@ -88,7 +88,7 @@ export function drawChart(host, sizes, series, cutoff, selected, onSelect) {
     host.setAttribute('aria-valuemin', first);
     host.setAttribute('aria-valuemax', last);
     host.setAttribute('aria-valuenow', selected);
-    const rates = series.map(s => s.name + ' ' + s.values[index].toFixed(2) + ' GB/s');
+    const rates = series.map(s => s.name + ' ' + s.values[index].toFixed(2) + ' ' + rateUnit);
     host.setAttribute('aria-valuetext', [bytes(selected), ...rates].join(', '));
     host.onkeydown = event => {
         let next;

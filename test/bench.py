@@ -20,7 +20,20 @@ IEEE = "CRC-32/ISO-HDLC"
 MODELS = [IEEE, "CRC-3/GSM", "CRC-8/SMBUS", "CRC-16/XMODEM", "CRC-16/ARC",
           "CRC-32/BZIP2", "CRC-32/ISCSI", "CRC-64/ECMA-182", "CRC-64/XZ",
           "CRC-64/NVME", "CRC-64/REDIS"]
-ALGORITHMS = "xor-fold clmul interleaved word byte nibble2 nibble bitwise".split()
+CRC_FAST_VERSION = "1.10.0"
+# Prefer dedicated one-shot functions over the generic model dispatch.
+CRC_FAST = {
+    IEEE: "crc32_iso_hdlc(data)",
+    "CRC-32/ISCSI": "crc32_iscsi(data)",
+    "CRC-64/NVME": "crc64_nvme(data)",
+    "CRC-16/ARC": "checksum(crc_fast::CrcAlgorithm::Crc16Arc, data)",
+    "CRC-16/XMODEM": "checksum(crc_fast::CrcAlgorithm::Crc16Xmodem, data)",
+    "CRC-32/BZIP2": "checksum(crc_fast::CrcAlgorithm::Crc32Bzip2, data)",
+    "CRC-64/ECMA-182": "checksum(crc_fast::CrcAlgorithm::Crc64Ecma182, data)",
+    "CRC-64/XZ": "checksum(crc_fast::CrcAlgorithm::Crc64Xz, data)",
+    "CRC-64/REDIS": "checksum(crc_fast::CrcAlgorithm::Crc64Redis, data)",
+}
+ALGORITHMS = "xor-fold clmul interleaved word byte xor-shift nibble bitwise".split()
 SIZES = [4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 128, 256, 512, 640, 1024, 1500,
          2048, 3072, 4096, 6144, 8192, 12288, 16384, 32768, 61440, 65536]
 
@@ -31,6 +44,10 @@ def output(*args):
 
 def build(*args):
     subprocess.run(args, check=True, stdout=sys.stderr)
+
+
+def generator_source():
+    return subprocess.check_output(["sh", ROOT / "src/amalgamate.sh"])
 
 
 def machine():
@@ -51,6 +68,8 @@ def options():
     p.add_argument("--cpu", type=int, help="pin to a Linux logical CPU")
     p.add_argument("--machine", default=machine(), help="CPU label")
     p.add_argument("--memory", type=str.strip, help="memory configuration, e.g. '2 × 4 GiB DDR4-2133'")
+    p.add_argument("--tune", choices=["generic", "cortex-a76"], default="generic",
+                   help="generator CPU tuning profile")
     p.add_argument("--profile", help="short label for builds with different flags")
     p.add_argument("--models", nargs="+", default=MODELS, help="catalogue names")
     p.add_argument("--algorithms", nargs="+", choices=ALGORITHMS, default=ALGORITHMS)
@@ -61,7 +80,7 @@ def options():
     mode.add_argument("--copy", action="store_true",
                       help="time memcpy alone and memcpy followed by a CRC of the destination")
     mode.add_argument("--scan", action="store_true", help="also time a read-only scan without CRC")
-    p.add_argument("--references", nargs="+", choices=["zlib", "zlib-ng"], default=[])
+    p.add_argument("--references", nargs="+", choices=["zlib", "zlib-ng", "crc-fast"], default=[])
     p.add_argument("--ms", type=int, default=3, help="calibration time in ms (default 3)")
     p.add_argument("--runs", type=int, default=7, help="timed runs per size (default 7)")
     a = p.parse_args()
@@ -72,8 +91,12 @@ def options():
     if a.stream_mib is not None and not 1 <= a.stream_mib <= 4095:
         p.error("--stream-mib must be between 1 and 4095")
     a.sizes = sorted(set(a.sizes))
-    if a.references and (a.language != "c" or IEEE not in a.models):
-        p.error("references require C and " + IEEE)
+    for ref in a.references:
+        if ref == "crc-fast":
+            if a.language != "rust" or not CRC_FAST.keys() & set(a.models):
+                p.error("crc-fast requires Rust and a supported model: " + ", ".join(CRC_FAST))
+        elif a.language != "c" or IEEE not in a.models:
+            p.error(ref + " requires C and " + IEEE)
     if a.cpu is not None:
         if not hasattr(os, "sched_setaffinity") or a.cpu not in os.sched_getaffinity(0):
             p.error("CPU unavailable for pinning")
@@ -84,32 +107,81 @@ def options():
 def sample(sizes, label):
     lines = output("./perf", *map(str, sizes)).splitlines()
     samples = [line.split() for line in lines]
-    times = [float(t) for t, _ in samples]
+    times = [float(t) for t, _, _ in samples]
     if len(times) != len(sizes) or not all(math.isfinite(t) and t > 0 for t in times):
         sys.exit(f"Invalid timings for {label}")
-    return times, [int(c, 16) for _, c in samples]
+    cycles = [float(c) for _, _, c in samples]
+    if not all(math.isfinite(c) and c >= 0 for c in cycles):
+        sys.exit(f"Invalid cycle counts for {label}")
+    return times, [int(c, 16) for _, c, _ in samples], cycles if all(cycles) else None
+
+
+def fold_cutoff(header, avx, wide):
+    if wide:
+        if "With 512-bit CLMUL, skip the mixed AVX2 loop" in header:
+            return None
+        match = re.search(r"With 512-bit CLMUL, XOR folding starts at (\d+) bytes", header)
+        if match:
+            return int(match[1])
+    arch = "x86-64" if avx else "little-endian ARM64"
+    match = re.search(rf"XOR folding starts at (\d+) bytes on {arch}", header)
+    return int(match[1]) if match else None
+
+
+def build_crc_fast(model, rustc, flags):
+    # Keep the C loop and Rust ABI wrapper identical to the generated benchmarks.
+    Path("crc.rs").write_text(f"""
+pub fn calc(data: &[u8]) -> u64 {{
+    crc_fast::{CRC_FAST[model]} as u64
+}}
+""")
+    Path("Cargo.toml").write_text(f"""
+[package]
+name = "perf"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "perf"
+path = "perf.rs"
+
+[dependencies]
+crc-fast = "={CRC_FAST_VERSION}"
+""")
+    env = dict(os.environ, RUSTC=rustc,
+               CARGO_ENCODED_RUSTFLAGS="\x1f".join(["-Cpanic=abort", *flags]))
+    subprocess.run(["cargo", "rustc", "--release", "--target-dir", "target", "--",
+                    "-Clink-arg=" + str(Path("perf.o").resolve())],
+                   env=env, check=True, stdout=sys.stderr)
+    shutil.copy("target/release/perf", "perf")
 
 
 def measure(a):
     rust = a.language == "rust"
-    source = ROOT / "universal_crc.c"
     driver = ROOT / "test/perf.c"
     flags = shlex.split(a.flags if a.flags is not None else ("-O" if rust else "-O2"))
+    # Without an explicit level, rustc defaults to 0 and Cargo release to 3.
+    if "crc-fast" in a.references and not re.search(
+            r"(?:^| )(-O|-C ?opt-level=[123sz])(?: |$)", " ".join(flags)):
+        sys.exit("Include -O or a nonzero optimization level in --flags for crc-fast")
     if any(f.startswith("-flto") for f in flags):
         sys.exit("Disable LTO so the compiler cannot hoist repeated CRC calls")
     cc = [a.cc, "-std=c99"]
-    build(*cc, "-O2", source, "-o", "generator")
+    source = generator_source()
+    Path("universal_crc.c").write_bytes(source)
+    build(*cc, "-O2", "universal_crc.c", "-o", "generator")
     catalogue = re.findall(r' name="([^"]+)"', output("./generator", "--list-models"))
     for model in a.models:
         if model not in catalogue:
             sys.exit("Use the full catalogue model name: " + model)
-    defines = ["-DPERF_SWEEP", f"-DPERF_RUNS={a.runs}", f"-DPERF_MS={a.ms}"]
+    defines = [f"-DPERF_RUNS={a.runs}", f"-DPERF_MS={a.ms}"]
     compiler = output(a.rustc if rust else a.cc, "--version").splitlines()[0]
     result = dict(version=output("./generator", "--version").splitlines()[0],
-                  source=hashlib.sha256(source.read_bytes()).hexdigest(),
+                  source=hashlib.sha256(source).hexdigest(),
                   cpu=a.machine, arch=platform.machine(), pin=a.cpu,
                   language="Rust" if rust else "C99", compiler=compiler, flags=flags,
                   sizes=a.sizes, runs=a.runs, ms=a.ms, references={}, models={})
+    result["tune"] = a.tune
     if a.profile:
         result["profile"] = a.profile
     if a.memory:
@@ -124,7 +196,9 @@ def measure(a):
         print("Reference:", label, file=sys.stderr, flush=True)
         driver_flags = ["-O2"] if rust else flags
         build(*cc, *driver_flags, *defines, macro, driver, "-o", "perf")
-        result[label + "_ns"], _ = sample(a.sizes, label)
+        result[label + "_ns"], _, cycles = sample(a.sizes, label)
+        if cycles:
+            result[label + "_cycles"] = cycles
     if rust:
         shutil.copy(ROOT / "test/perf.rs", "perf.rs")
         result["driver"] = output(a.cc, "--version").splitlines()[0]
@@ -132,12 +206,27 @@ def measure(a):
         features = output(a.rustc, *flags, "--print", "cfg")
         avx = 'target_arch="x86_64"' in features and all(
             f'target_feature="{f}"' in features for f in ("sse2", "pclmulqdq", "ssse3", "avx2"))
+        wide = avx and all(f'target_feature="{f}"' in features for f in ("vpclmulqdq", "avx512bw"))
+        neon = all(f in features for f in ('target_arch="aarch64"', 'target_endian="little"',
+                                           'target_feature="aes"', 'target_feature="neon"'))
     else:
         probe = """int main(void)
 {
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(CRC_NO_CLMUL)
-    return !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("ssse3") &&
-             __builtin_cpu_supports("pclmul"));
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("ssse3") &&
+          __builtin_cpu_supports("pclmul"))) return 1;
+#if !defined(CRC_NO_AVX512) && (__GNUC__ >= 11 || (defined(__clang__) && __clang_major__ >= 12))
+    if (__builtin_cpu_supports("vpclmulqdq") && __builtin_cpu_supports("avx512bw")) return 3;
+#endif
+    return 0;
+#elif defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON) && !defined(CRC_NO_CLMUL)
+#ifdef __ARM_FEATURE_AES
+    return 2;
+#elif defined(__clang__) && __clang_major__ >= 19
+    return __builtin_cpu_supports("aes") ? 2 : 1;
+#else
+    return 1;
+#endif
 #else
     return 1;
 #endif
@@ -145,35 +234,49 @@ def measure(a):
 """
         Path("probe.c").write_text(probe)
         build(*cc, *flags, "probe.c", "-o", "probe")
-        avx = subprocess.run(["./probe"]).returncode == 0
+        status = subprocess.run(["./probe"]).returncode
+        avx, neon, wide = status in (0, 3), status == 2, status == 3
     for model in dict.fromkeys(a.models):
         row = dict(cutoff=None, ns={})
         result["models"][model] = row
         checks = None
-        for algo in dict.fromkeys(a.algorithms + (a.references if model == IEEE else [])):
+        supported = model in CRC_FAST if rust else model == IEEE
+        for algo in dict.fromkeys(a.algorithms + (a.references if supported else [])):
             print(model, algo, file=sys.stderr, flush=True)
-            if algo in a.references:
+            if algo == "crc-fast":
+                result["references"][algo] = CRC_FAST_VERSION
+                build_crc_fast(model, a.rustc, flags)
+            elif algo in a.references:
                 result["references"][algo] = output("pkg-config", "--modversion", algo)
                 libs = shlex.split(output("pkg-config", "--cflags", "--libs", algo))
                 macro = "-DPERF_ZLIB" if algo == "zlib" else "-DPERF_ZLIB_NG"
                 build(*cc, *flags, *defines, macro, driver, *libs, "-o", "perf")
             else:
-                build("./generator", "-m", model, "-a", algo, "--language", a.language, "-o", ".")
-                if algo == "xor-fold" and avx:
+                build("./generator", "-m", model, "-a", algo, "--language", a.language,
+                      "--tune", a.tune, "-o", ".")
+                if algo in ("clmul", "xor-fold"):
                     header = Path("crc.rs" if rust else "crc.h").read_text()
-                    match = re.search(r"XOR folding starts at (\d+) bytes", header)
-                    if match:
-                        row["cutoff"] = int(match[1])
+                    if f"--tune={a.tune}" in header:
+                        row.setdefault("tuned", []).append(algo)
+                    if algo == "xor-fold" and (avx or neon):
+                        row["cutoff"] = fold_cutoff(header, avx, wide)
                 if rust:
                     build(a.rustc, "--edition=2021", "-Cpanic=abort", *flags,
                           "-Clink-arg=perf.o", "perf.rs", "-o", "perf")
                 else:
                     build(*cc, *flags, *defines, "-I.", driver, "crc.c", "-o", "perf")
-            times, values = sample(a.sizes, f"{model} {algo}")
+            times, values, cycles = sample(a.sizes, f"{model} {algo}")
             if checks is not None and checks != values:
                 sys.exit(f"CRC mismatch for {model} {algo}")
             checks = values
             row["ns"][algo] = times
+            if cycles:
+                row.setdefault("cycles", {})[algo] = cycles
+    if any("cycles" in row for row in result["models"].values()) or any(
+            key in result for key in ("scan_cycles", "copy_cycles")):
+        result["cycle_event"] = "cycles:u"
+    else:
+        print("Timing only, no hardware cycles recorded", file=sys.stderr)
     return result
 
 

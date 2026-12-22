@@ -74,8 +74,19 @@ function hex(value, width) {
     return '0x' + value.toString(16).padStart(Math.ceil(width / 4), '0');
 }
 
+// Preserve empty comma-separated items so "20,,60" is reported as an error.
+// The generator checks the numeric limits. Keep the original text while typing.
+function fixedSizes() {
+    const text = $('fixed-size').value.trim();
+    if (!text) return [];
+    const items = text.split(/\s*,\s*|\s+/);
+    if (items.some(item => !/^\d+$/.test(item))) return null;
+    const sizes = items.map(item => item.replace(/^0+(?=\d)/, ''));
+    return [...new Set(sizes)].sort((a, b) => a - b);
+}
+
 // The universal_crc arguments for the form; values are checked by the tool
-function toolArguments() {
+function toolArguments(sizes) {
     const p = formParameters();
     const model = matchingModel(p);
     const args = isRust() ? ['--language=rust'] : [];
@@ -98,6 +109,10 @@ function toolArguments() {
         }
     }
     args.push(`--algorithm=${$('algorithm').value}`);
+    if (usesClmul() && $('max-vector-bits').value !== '512') {
+        args.push(`--max-vector-bits=${$('max-vector-bits').value}`);
+    }
+    if ($('tune').value !== 'generic') args.push(`--tune=${$('tune').value}`);
     if (usesInterleave() && $('interleave').value !== '4') {
         args.push(`--interleave=${$('interleave').value}`);
     }
@@ -107,8 +122,9 @@ function toolArguments() {
             args.push(`--${id}=${value}`);
         }
     }
-    if ($('test').checked) {
-        args.push('--test');
+    for (const size of sizes) args.push(`--fixed-size=${size}`);
+    for (const id of ['cpu-detect', 'combine', 'test']) {
+        if ($(id).checked) args.push('--' + id);
     }
     return args;
 }
@@ -117,13 +133,27 @@ function isRust() {
     return $('language').value === 'rust';
 }
 
+function usesTable() {
+    return !['bitwise', 'xor-shift'].includes($('algorithm').value);
+}
+
+function usesCustomTypes() {
+    return !isRust() && Boolean($('crc-type').value.trim() ||
+        (usesTable() && $('table-type').value.trim()));
+}
+
 function outputFields() {
-    return isRust() ? ['name'] : ['name', 'crc-type', 'table-type'];
+    if (isRust()) return ['name'];
+    return usesTable() ? ['name', 'crc-type', 'table-type'] : ['name', 'crc-type'];
+}
+
+function usesClmul() {
+    return ['clmul', 'xor-fold'].includes($('algorithm').value);
 }
 
 // The algorithms that take --interleave
 function usesInterleave() {
-    return ['interleaved', 'clmul', 'xor-fold'].includes($('algorithm').value);
+    return $('algorithm').value === 'interleaved' || usesClmul();
 }
 
 function shellWord(arg) {
@@ -137,10 +167,11 @@ function showStatus(text, error) {
 
 // Keep validation in the tool. Reveal the field named in its diagnostic.
 function showInputError(message) {
-    const match = message.match(/(?:^|--)(width|poly|init|xorout|name|crc-type|table-type|interleave)\b/);
+    const match = message.match(/(?:^|--)(width|poly|init|xorout|name|crc-type|table-type|interleave|fixed-size)\b/);
     if (match) {
         const field = $(match[1]);
         field.closest('details').open = true;
+        field.closest('label').after($('status'));
         field.setAttribute('aria-invalid', 'true');
         field.setAttribute('aria-describedby', 'status');
         message = message.replace(match[0], field.closest('label').firstChild.textContent.trim());
@@ -171,9 +202,10 @@ function showOutputCurrent(current) {
     if (!current) {
         $('fold-plan').hidden = true;
         $('command').textContent = '';
+        $('tune-help').textContent = '';
         renderUsage(null);
     }
-    $('check-details').hidden = $('use-files').hidden = $('equivalent').hidden = !current;
+    $('check-details').hidden = $('equivalent').hidden = !current;
     $('output').classList.toggle('stale', !current);
     $('output').inert = !current;
     for (const id of ['copy', 'download-file', 'download-all']) {
@@ -213,7 +245,13 @@ async function generateFiles(args) {
 
 async function generate() {
     const run = ++generation;
-    const args = toolArguments();
+    const sizes = fixedSizes();
+    if (!sizes) {
+        showInputError('Use whole numbers separated by commas or spaces in --fixed-size.');
+        showOutputCurrent(false);
+        return;
+    }
+    const args = toolArguments(sizes);
     let result;
 
     try {
@@ -237,7 +275,6 @@ async function generate() {
         showOutputCurrent(false);
         return;
     }
-    $('command').textContent = ['universal_crc', ...args, '-o', '.'].map(shellWord).join(' ');
     files = new Map([...result.files].sort(([a], [b]) => fileOrder(a, b)));
     $('download-all').textContent = files.size === 1 ?
         `Download ${files.keys().next().value}` : `Download ZIP · ${files.size} files`;
@@ -258,35 +295,56 @@ async function generate() {
     const model = matchingModel(p);
     const headerName = files.keys().next().value;
     const header = files.get(headerName);
+    // The generator decides whether the profile applies to this polynomial and algorithm.
+    const tuning = header.match(/^ \* ARM64 PMULL: (.*)$/m);
+    const requested = $('tune').value !== 'generic';
+    $('tune-help').textContent = tuning ? `ARM64 PMULL will ${tuning[1]}` :
+        requested ? 'This profile has no effect on the selected CRC and algorithm. Output is generic.' :
+        'Cortex-A76 tunes long ARM64 PMULL updates. CPU detection stays unchanged.';
+    const effective = tuning ? args : args.filter(arg => !arg.startsWith('--tune='));
+    $('command').textContent = ['universal_crc', ...effective, '-o', '.'].map(shellWord).join(' ');
     const check = header.match(/^ \*   check +(0x[0-9a-f]+)/m)?.[1];
     if ($('algorithm').value === 'xor-fold') {
-        const fold = header.match(/^ \* (XOR folding starts at .*|No XOR schedule selected .*)$/m);
+        const fold = [...header.matchAll(/^ \* (XOR folding starts at .*|With 512-bit CLMUL, .*|No XOR schedule selected .*)$/gm)]
+            .map(match => match[1]).join(' ');
         if (fold) {
-            showDescription(fold[1], fold[1].startsWith('No XOR') ? 'clmul' : 'xor-fold');
+            showDescription(fold, fold.startsWith('No XOR') ? 'clmul' : 'xor-fold');
             const source = isRust() ? header : files.get(headerName.replace(/\.h$/, '.c'));
             showFoldPlan(source, p);
         }
     }
-    const label = (chosenAlias ? chosenAlias + ' → ' : '') + (model?.name ?? 'Custom');
+    const label = chosenAlias || (!$('model').value && model?.name);
     showOutputCurrent(true);
-    showStatus(`${label} · CRC of “123456789” = ${check}`, false);
-    renderUsage({model, check, args, files});
+    const profile = requested && (tuning ? 'Cortex-A76' : 'Generic');
+    showStatus([label, profile, `CRC of “123456789” = ${check}`].filter(Boolean).join(' · '), false);
+    renderUsage({model, check, args: effective, files, sizes});
+    if (pendingScroll) showSection();
 }
 
 // Read the actual schedule from the generated implementation, including custom CRCs.
 function showFoldPlan(source, params) {
-    const plan = source?.match(/\* XOR fold: (\w+), (\d+)-byte scratch buffer\s+\* Powers of x\^8: ([\d, ]+)/);
-    $('fold-plan').hidden = !plan;
-    if (!plan) return;
-    const [, kind, scratch, powers] = plan;
+    const plans = /\* (NEON |AVX-512 )?XOR fold: (\w+), (\d+)-byte scratch buffer\s+\* Powers of x\^8: ([\d, ]+)/g;
+    const targets = $('fold-targets');
+    targets.replaceChildren();
+    for (const match of (source ?? '').matchAll(plans)) {
+        const details = $('fold-details').content.cloneNode(true);
+        renderFold(details, params, match);
+        targets.append(details);
+    }
+    $('fold-plan').hidden = !targets.childElementCount;
+}
+
+function renderFold(details, params, [, target, kind, scratch, powers]) {
     const terms = powers.split(', ').map(Number);
-    const names = { periodic: 'Periodic XOR', sparse: 'Sparse XOR', mixed: 'Mixed XOR and CLMUL' };
-    $('fold-kind').textContent = names[kind];
-    $('fold-storage').textContent = terms.length + ' terms · ' + terms[0] +
+    const names = { periodic: 'Periodic XOR', sparse: 'Sparse XOR', mixed: 'Mixed XOR and CLMUL',
+        grouped: 'Delayed XOR' };
+    const cpu = target === 'NEON ' ? 'ARM64' : target ? 'x86-64 AVX-512' : 'x86-64 AVX2';
+    details.querySelector('strong').textContent = cpu + ' · ' + names[kind];
+    details.querySelector('.hint').textContent = terms.length + ' terms · ' + terms[0] +
         '-byte span · ' + scratch + '-byte scratch buffer';
 
     // For even polynomials the CRC's x^width factor can be essential.
-    const equation = $('fold-equation');
+    const equation = details.querySelector('.identity');
     equation.replaceChildren();
     function power(base, exponent) {
         const sup = document.createElement('sup');
@@ -308,7 +366,7 @@ function showFoldPlan(source, params) {
     }
     equation.append((even ? ')' : '') + ' ≡ 0 (mod P)');
     const offsets = terms.slice(1).map(t => terms[0] - t);
-    $('fold-action').textContent = kind === 'periodic' ?
+    details.querySelector('.action').textContent = kind === 'periodic' ?
         'Bytes ' + terms[0] + ' positions apart contribute equally, so the loop XORs them together.' :
         'To eliminate a byte, XOR it into the bytes at offsets +' + offsets.join(', +') +
         ' from its position. The generated loop processes whole vectors at once.';
@@ -319,6 +377,7 @@ function schedule() {
     ++generation;
     cancel?.();
     showOutputCurrent(false);
+    $('check-details').before($('status'));
     showStatus('Generating…', false);
     for (const field of $('generator').querySelectorAll('[aria-invalid]')) {
         field.removeAttribute('aria-invalid');
@@ -337,113 +396,172 @@ function showModel(model) {
     $('refout').checked = model.refout;
 }
 
-// Search separately from the native picker. Only an explicit choice changes the CRC.
+// The select remains authoritative. Editing a query never changes the CRC.
 function setupSearch() {
-    const panel = $('find-model');
-    const search = $('model-search');
-    const matches = $('matches');
+    const field = $('model-search');
     const picker = $('model');
+    const list = $('matches');
+    const panel = $('catalogue');
+    let active;
+    const normalize = name => name.toUpperCase().replace(/[^A-Z0-9]/g, '');
 
     function close() {
-        panel.open = false;
-        search.value = '';
-        picker.focus();
+        panel.hidden = true;
+        field.setAttribute('aria-expanded', 'false');
+        field.removeAttribute('aria-activedescendant');
+        field.value = picker.value || 'Custom';
+        active = null;
     }
 
-    function add(label, model, alias = '') {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = label;
-        button.onclick = () => {
-            close();
-            picker.value = model;
-            picker.dispatchEvent(new Event('change'));
-            chosenAlias = alias;
-        };
-        matches.append(button);
+    function highlight(option) {
+        if (active) active.setAttribute('aria-selected', 'false');
+        active = option;
+        if (!option) {
+            field.removeAttribute('aria-activedescendant');
+            return;
+        }
+        option.setAttribute('aria-selected', 'true');
+        field.setAttribute('aria-activedescendant', option.id);
+        option.scrollIntoView({block: 'nearest'});
     }
 
-    function find() {
-        const query = search.value.trim().toUpperCase();
-        matches.replaceChildren();
-        $('search-status').textContent = '';
-        if (!query) return;
+    function choose(option) {
+        picker.value = option.dataset.name;
+        picker.dispatchEvent(new Event('change'));
+        chosenAlias = option.dataset.alias;
+        close();
+        if (!picker.value) $('width').focus();
+        else field.select();
+    }
+
+    function find(query) {
+        const raw = query.trim().toUpperCase();
+        const key = normalize(raw);
         const results = [];
         for (const {name, aliases} of models) {
-            const names = [name, ...aliases];
-            const exact = names.find(n => n.toUpperCase() === query);
-            const match = exact || names.find(n => n.toUpperCase().includes(query));
-            if (match) results.push({name, exact, match});
+            let score = Infinity, alias = '';
+            for (const label of [name, ...aliases]) {
+                const text = normalize(label);
+                const rank = !raw ? 0 : label.toUpperCase() === raw ? 0 :
+                    !key ? Infinity : text === key ? 1 : text.startsWith(key) ? 2 :
+                    text.includes(key) ? 3 : Infinity;
+                if (rank < score) {
+                    score = rank;
+                    alias = label === name ? '' : label;
+                }
+            }
+            if (score < Infinity) results.push({name, alias, score});
         }
-        results.sort((a, b) => Boolean(b.exact) - Boolean(a.exact));
-        for (const {name, match} of results) {
-            if (match === name) add(name, name);
-            else add(match + ' → ' + name, name, match);
+        results.sort((a, b) => a.score - b.score);
+        list.replaceChildren();
+        $('search-status').textContent = results.length ?
+            results.length + (results.length === 1 ? ' model' : ' models') + ' · Select to apply' :
+            'No match. Your current CRC is unchanged.';
+        const custom = {name: '', alias: ''};
+        if (!raw) results.unshift(custom);
+        else results.push(custom);
+        for (const {name, alias} of results) {
+            const option = document.createElement('div');
+            option.id = 'match-' + list.childElementCount;
+            option.setAttribute('role', 'option');
+            option.dataset.name = name;
+            option.dataset.alias = alias;
+            option.textContent = alias ? alias + ' → ' + name : name || 'Custom parameters…';
+            list.append(option);
         }
-        if (results.length) {
-            $('search-status').textContent = results.length === 1 ? '1 match' : results.length + ' matches';
-        } else {
-            $('search-status').textContent = 'No match. Your current CRC is unchanged.';
-            add('Enter custom parameters', '');
-        }
+        panel.hidden = false;
+        field.setAttribute('aria-expanded', 'true');
+        list.scrollTop = 0;
+        highlight(raw && results.length > 1 ? list.firstElementChild : null);
     }
 
-    panel.ontoggle = () => {
-        if (panel.open) {
-            find();
-            search.focus();
+    field.onclick = () => {
+        if (panel.hidden) {
+            field.value = '';
+            find('');
         }
     };
-    panel.onkeydown = event => {
-        if (event.key === 'Escape') {
-            event.preventDefault();
+    field.onfocus = () => field.select();
+    field.oninput = () => find(field.value);
+    field.onblur = close;
+    list.onmousedown = e => e.preventDefault();
+    list.onclick = e => {
+        if (e.target.matches('[role=option]')) choose(e.target);
+    };
+    field.onkeydown = e => {
+        if (e.isComposing) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (panel.hidden) find('');
+            const down = e.key === 'ArrowDown';
+            const next = down ? active?.nextElementSibling : active?.previousElementSibling;
+            highlight(next || active || (down ? list.firstElementChild : list.lastElementChild));
+        } else if (e.key === 'Enter' && !panel.hidden) {
+            e.preventDefault();
+            if (active) choose(active);
+        } else if (e.key === 'Escape' && !panel.hidden) {
+            e.preventDefault();
             close();
+            field.select();
         }
     };
-    search.oninput = find;
+    $('model-native').hidden = true;
+    $('model-picker').hidden = false;
+    return close;
 }
 
+const labels = {
+    bitwise: 'Minimal code', nibble: 'Small table', 'xor-shift': 'Table-free shifts',
+    byte: 'Byte lookup', word: 'Four-byte lookup', interleaved: 'Parallel lookups',
+    clmul: 'Hardware acceleration', 'xor-fold': 'Long buffers'
+};
+
 const advice = {
-    bitwise: 'Use when you have no room for a lookup table. Usually the slowest choice.',
+    bitwise: 'Keep the code small and avoid lookup tables.',
+    'xor-shift': 'Skip the table on 32-bit or 64-bit CPUs. Try this if most calls process at least four bytes.',
     nibble: 'Use a small 16-entry table when storage is tight.',
-    nibble2: 'Use a 32-entry table to process both halves of a byte in parallel.',
     byte: 'A good starting point on microcontrollers with room for a 256-entry table.',
     word: 'Process four bytes at once if you can spare a larger table than byte.',
     interleaved: 'Try parallel table lookups on fast 64-bit CPUs without hardware acceleration.',
     clmul: 'Recommended for most desktops and servers.',
-    'xor-fold': 'Try this for large calls on x86-64.'
+    'xor-fold': 'Try this for large calls on x86-64 or ARM64.'
 };
 
 function showDescription(text, algorithm) {
     if (algorithm === 'xor-fold') {
         text += ' Shorter calls and unsupported targets use clmul.';
-        if (isRust()) text += ' Enable these CPU features at compile time.';
-    } else if (algorithm === 'clmul') {
-        text += isRust() ? ' Enable CPU features at compile time for acceleration. Otherwise Rust uses tables.' :
-            ' Uses hardware acceleration where available and tables elsewhere.';
     }
     $('algorithm-description').textContent = text;
 }
 
 function showAlgorithm(algorithms) {
     const algorithm = algorithms.find(a => a.name === $('algorithm').value);
+    const detect = usesClmul();
+    $('vector-field').hidden = !detect;
+    $('cpu-detect-field').hidden = !detect;
+    if (!detect) $('cpu-detect').checked = false;
+    $('cpu-detect-c').hidden = isRust();
+    $('cpu-detect-rust').hidden = !isRust();
+    $('acceleration').hidden = !detect;
+    $('build-advice').textContent = $('cpu-detect').checked ?
+        'Supply your application’s CPU detector.' : isRust() ?
+        'Rust uses tables unless you enable CPU features or supply a detector.' :
+        'GCC and Clang detect features on x86-64 at runtime.';
+    const topic = { bitwise: 'bitwise', byte: 'tables', nibble: 'tables',
+        word: 'tables', interleaved: 'interleaving' };
+    destinations.set($('algorithm-article'), topic[algorithm.name] || algorithm.name);
     showDescription(advice[algorithm.name] || algorithm.description + '.', algorithm.name);
     $('name-label').textContent = isRust() ? 'Module name' : 'Function and file prefix';
-    $('crc-type-field').hidden = $('table-type-field').hidden = isRust();
+    const prefix = isRust() ? '' : ($('name').value.trim() || 'crc') + '_';
+    $('fixed-update').textContent = prefix + 'update_60';
+    $('fixed-calc').textContent = prefix + 'calc_60';
+    $('crc-type-field').hidden = isRust();
+    $('table-type-field').hidden = isRust() || !usesTable();
     $('interleave-field').hidden = $('interleave-help').hidden = !usesInterleave();
 
     const model = matchingModel(formParameters());
     $('aliases').textContent = model?.aliases.length ?
         `${model.name} is also known as ${model.aliases.join(', ')}.` : '';
-    const options = [];
-    for (const id of outputFields()) {
-        const value = $(id).value.trim();
-        if (value && value !== $(id).defaultValue) options.push(value);
-    }
-    if (usesInterleave() && $('interleave').value !== '4') {
-        options.push('interleave ' + $('interleave').value);
-    }
-    $('overrides').textContent = options.length ? '· ' + options.join(', ') : '';
     updateGuide();
 }
 
@@ -463,6 +581,10 @@ function formState() {
         state.set('refout', String(p.refout));
     }
     state.set('algorithm', $('algorithm').value);
+    if (usesClmul() && $('max-vector-bits').value !== '512') {
+        state.set('max-vector-bits', $('max-vector-bits').value);
+    }
+    if ($('tune').value !== 'generic') state.set('tune', $('tune').value);
     if (usesInterleave() && $('interleave').value !== '4') {
         state.set('interleave', $('interleave').value);
     }
@@ -475,8 +597,10 @@ function formState() {
             state.set(id, value);
         }
     }
-    if ($('test').checked) {
-        state.set('test', 'true');
+    const sizes = fixedSizes()?.join(',') ?? $('fixed-size').value.trim();
+    if (sizes) state.set('fixed-size', sizes);
+    for (const id of ['cpu-detect', 'combine', 'test']) {
+        if ($(id).checked) state.set(id, 'true');
     }
     return state;
 }
@@ -484,30 +608,63 @@ function formState() {
 // Keep plain anchors for the static page and carry the form across sections
 // when the generator is available. Old article and download URLs point to
 // headings inside their new sections.
+function prepareArticles() {
+    for (const article of document.querySelectorAll('.article')) {
+        const toc = article.querySelector('.contents');
+        if (toc) {
+            for (const heading of article.querySelectorAll('h3[id]')) {
+                const link = document.createElement('a');
+                link.href = '#' + heading.id;
+                link.textContent = heading.dataset.short || heading.textContent;
+                if (toc.childElementCount) toc.append(' · ');
+                toc.append(link);
+            }
+            toc.hidden = false;
+        }
+        const top = document.createElement('a');
+        top.className = 'back-top';
+        top.href = '#' + article.id;
+        top.textContent = 'Back to top ↑';
+        article.querySelector('.end').append(top);
+    }
+}
+
+prepareArticles();
+showFoldExample();
+const siteTitle = document.title;
 const sections = document.querySelectorAll('main > section');
-const destinations = new Map(Array.from(document.querySelectorAll('a[href^="#"]'),
+const destinations = new Map(Array.from(document.querySelectorAll('a[href^="#"]:not(.permalink, .example)'),
     link => [link, link.hash.slice(1)]));
 
 function destination() {
     const hash = location.hash.slice(1);
     const id = new URLSearchParams(hash).get('section') || hash;
     const target = $(id);
-    return target?.matches('section, h2, h3, #test, #license, #contact') ? target : $('generate');
+    return target?.matches('section, h2, h3, details[id].topic, #usage-acceleration, #source, #test, #license, #contact') ? target : $('generate');
 }
 
+// Source and build instructions only have their final position after generation.
+let pendingScroll = false;
 function showSection(event) {
     const target = destination();
+    pendingScroll = $('download-all').disabled && ['source', 'usage-acceleration'].includes(target.id);
     const current = target.closest('section') || $('generate');
     for (const section of sections) section.hidden = section !== current;
+    const article = current.classList.contains('article');
+    $('articles').hidden = !article;
+    document.title = article ? current.querySelector('h2').textContent + ' — universal_crc' : siteTitle;
     for (const link of document.querySelectorAll('nav a')) {
-        if (destinations.get(link) === current.id) link.setAttribute('aria-current', 'page');
+        const id = article && link.closest('#sections') ? 'how' : current.id;
+        if (destinations.get(link) === id) link.setAttribute('aria-current', 'page');
         else link.removeAttribute('aria-current');
     }
-    if (target === $('license')) target.open = true;
-    if (current === $('performance') && models.length) syncBenchmarks();
+    for (let box = target.closest('details'); box; box = box.parentElement.closest('details')) {
+        box.open = true;
+    }
+    if (current === $('performance')) syncBenchmarks(target.id);
 
     if (event || target !== current) {
-        const focus = target === $('license') ? target.querySelector('summary') : target;
+        const focus = target.matches('details') ? target.querySelector('summary') : target;
         if (focus.tabIndex < 0) focus.tabIndex = -1;
         focus.focus({ preventScroll: true });
         if (target === current) window.scrollTo(0, 0);
@@ -515,11 +672,47 @@ function showSection(event) {
     }
 }
 
-function saveState() {
-    const state = formState();
-    const hash = id => '#' + state + (id === 'generate' ? '' : '&section=' + id);
-    for (const [link, id] of destinations) link.hash = hash(id);
-    history.replaceState(null, '', hash(destination().id));
+// Keep generator arguments separate from the independently chosen chart.
+function generatorParams() {
+    const params = new URLSearchParams(location.hash.slice(1));
+    if (!location.hash.includes('=')) return new URLSearchParams();
+    for (const key of [...params.keys()]) {
+        if (key === 'section' || key.startsWith('bench-')) params.delete(key);
+    }
+    return params;
+}
+
+function saveState(updateAddress = true, target = destination()) {
+    const state = models.length ? formState() : generatorParams();
+    function hash(id, view = benchmarkView) {
+        const params = new URLSearchParams(state);
+        if (id !== 'generate') params.set('section', id);
+        if (view && (id === 'performance' || id === 'choose-algorithm')) {
+            for (const [key, value] of view) params.set(key, value);
+        }
+        return '#' + params;
+    }
+    for (const [link, id] of destinations) {
+        const {bench, model, size} = link.dataset;
+        if (!bench) link.hash = hash(id);
+        else {
+            const run = benchmarks.find(r => r.id === bench);
+            const data = run?.models[model]?.ns;
+            if (data?.clmul && data['xor-fold'] && run.sizes.includes(Number(size))) {
+                link.hash = hash('performance', measurement(run, model, size, 'ns', 'GB/s', 'xor-fold,clmul'));
+            }
+        }
+    }
+    for (const link of document.querySelectorAll('a.example')) {
+        const params = new URLSearchParams(link.hash.slice(1));
+        if (state.get('language') === 'rust') params.set('language', 'rust');
+        else params.delete('language');
+        link.hash = params;
+    }
+    if (!updateAddress) return;
+    // Keep a direct article URL shareable without the default form settings.
+    if (target.closest('.article') && location.hash === '#' + target.id) return;
+    history.replaceState(null, '', hash(target.id));
 }
 
 // Share the static selection guide with the form. Only an explicit button
@@ -545,7 +738,7 @@ function prepareGuide() {
             if (!name) return;
             $('algorithm').value = name;
             $('algorithm').dispatchEvent(new Event('change'));
-            if (guide === $('guide')) document.querySelector('nav a').click();
+            if (guide === $('guide')) document.querySelector('#sections a').click();
             else $('choice-help').open = false;
             $('algorithm').focus();
         });
@@ -554,10 +747,9 @@ function prepareGuide() {
 
 function updateGuide() {
     const width = Number($('width').value);
-    const customType = !isRust() && ($('table-type').value.trim() || $('crc-type').value.trim());
-    const bytes = !customType && [1, 2, 4, 8].find(n => width > 0 && width <= n * 8);
+    const bytes = !usesCustomTypes() && [1, 2, 4, 8].find(n => width > 0 && width <= n * 8);
     const full = $('interleave').value === '1' ? 2048 : 4096;
-    const entries = { bitwise: 0, nibble: 16, nibble2: 32, byte: 256, word: 1024,
+    const entries = { bitwise: 0, 'xor-shift': 0, nibble: 16, byte: 256, word: 1024,
         interleaved: full, clmul: full, 'xor-fold': full };
     function size(n) {
         if (!bytes || !n) return String(n);
@@ -575,7 +767,7 @@ function updateGuide() {
                 button.setAttribute('aria-pressed', String(selected));
                 let label = size(entries[name]);
                 if (isRust() && ['clmul', 'xor-fold'].includes(name)) {
-                    label += ' (' + size(256) + ' accelerated)';
+                    label += ' (' + size(256) + ' if built for CLMUL)';
                 }
                 values.push(label);
             }
@@ -592,23 +784,30 @@ function loadState(algorithms) {
         showModel(model);
     }
     for (const id of ['width', 'poly', 'init', 'xorout', 'interleave', 'name', 'crc-type',
-                      'table-type']) {
+                      'table-type', 'fixed-size']) {
         if (state.has(id)) {
             $(id).value = state.get(id);
         }
     }
-    for (const id of ['refin', 'refout', 'test']) {
+    for (const id of ['tune', 'max-vector-bits']) {
+        if ([...$(id).options].some(o => o.value === state.get(id))) $(id).value = state.get(id);
+    }
+    $('language').value = state.get('language') === 'rust' ? 'rust' : 'c';
+    // Older links used a Rust-only option. An explicit new value takes priority.
+    if (isRust() && !state.has('cpu-detect') && state.has('rust-detect')) {
+        state.set('cpu-detect', state.get('rust-detect'));
+    }
+    for (const id of ['refin', 'refout', 'cpu-detect', 'combine', 'test']) {
         if (state.has(id)) {
             $(id).checked = state.get(id) === 'true';
         }
     }
-    $('language').value = state.get('language') === 'rust' ? 'rust' : 'c';
-    if (algorithms.some((a) => a.name === state.get('algorithm'))) {
-        $('algorithm').value = state.get('algorithm');
-    }
+    const requested = state.get('algorithm');
+    const available = algorithms.some(a => a.name === requested);
+    $('algorithm-notice').hidden = !requested || available;
+    if (available) $('algorithm').value = requested;
     $('model').value = state.has('width') ? '' : matchingModel(formParameters())?.name ?? '';
     $('parameters').open = !$('model').value;
-    $('find-model').open = false;
     chosenAlias = '';
 }
 
@@ -686,16 +885,36 @@ function zip(entries) {
     return new Blob([...parts, ...directory, end], { type: 'application/zip' });
 }
 
-async function copyShown() {
-    try {
-        await navigator.clipboard.writeText(files.get(shown) ?? '');
-        $('copy').textContent = 'Copied';
-    } catch {
-        // Without clipboard access, select the code for copying by hand
-        getSelection().selectAllChildren($('code'));
-        $('copy').textContent = 'Copy manually';
+function enableCopy(button, code) {
+    let reset;
+    button.addEventListener('click', async () => {
+        const text = code.textContent;
+        try {
+            await navigator.clipboard.writeText(text);
+            button.textContent = 'Copied';
+        } catch {
+            if (text !== code.textContent) return;
+            getSelection().selectAllChildren(code);
+            button.textContent = 'Copy manually';
+        }
+        clearTimeout(reset);
+        reset = setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+    });
+}
+
+function setupExamples() {
+    for (const code of document.querySelectorAll('#integration pre > code, #help pre > code')) {
+        const box = document.createElement('div');
+        box.className = 'snippet';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Copy';
+        button.setAttribute('aria-live', 'polite');
+        const pre = code.parentElement;
+        pre.replaceWith(box);
+        box.append(pre, button);
+        enableCopy(button, code);
     }
-    setTimeout(() => { $('copy').textContent = 'Copy'; }, 1500);
 }
 
 async function start() {
@@ -707,6 +926,7 @@ async function start() {
         algorithms = parseAlgorithms((await runTool(tool, ['--help'])).stdout);
         if (!models.length || !algorithms.length) throw new Error('Empty catalogue');
     } catch (e) {
+        $('generator').before($('status'));
         $('generator').hidden = true;
         showStatus(`Online generator unavailable. See Command line for offline use. ${e.message}`, true);
         return;
@@ -725,19 +945,28 @@ async function start() {
         option.textContent = algorithm.name;
         $('algorithm').append(option);
     }
+    const narrow = matchMedia('(max-width: 46rem)');
+    function labelAlgorithms() {
+        for (const option of $('algorithm').options) {
+            const label = labels[option.value];
+            option.textContent = !narrow.matches && label ? option.value + ' · ' + label : option.value;
+        }
+    }
+    labelAlgorithms();
+    narrow.addEventListener('change', labelAlgorithms);
     prepareGuide();
     function restoreForm() {
         $('generator').reset();
         $('algorithm').value = 'clmul';
         loadState(algorithms);
+        resetSearch();
         showAlgorithm(algorithms);
         saveState();
     }
-    setupSearch();
+    const resetSearch = setupSearch();
     restoreForm();
     window.addEventListener('hashchange', () => {
-        const state = new URLSearchParams(location.hash.slice(1));
-        state.delete('section');
+        const state = generatorParams();
         if (state.has('model') || state.has('width')) {
             if (state.toString() === formState().toString()) return;
             restoreForm();
@@ -746,16 +975,17 @@ async function start() {
     });
 
     function updateForm(event) {
+        if (event.target === $('algorithm')) $('algorithm-notice').hidden = true;
         if (event.target.id === 'model') {
             chosenAlias = '';
             const model = models.find((m) => m.name === $('model').value);
             if (model) showModel(model);
             $('parameters').open = !model;
-            $('find-model').open = false;
         } else if ($('parameters').contains(event.target)) {
             chosenAlias = '';
             $('model').value = matchingModel(formParameters())?.name ?? '';
         }
+        resetSearch();
         showAlgorithm(algorithms);
         saveState();
         schedule();
@@ -779,7 +1009,7 @@ async function start() {
         tabs[next].focus();
         tabs[next].click();
     });
-    $('copy').addEventListener('click', copyShown);
+    enableCopy($('copy'), $('code'));
     const downloadFile = () => download(shown, new Blob([files.get(shown)], { type: 'text/plain' }));
     $('download-file').addEventListener('click', downloadFile);
     $('download-all').addEventListener('click', () => {
@@ -792,8 +1022,9 @@ async function start() {
     generate();
 }
 
+setupExamples();
+initBenchmarks();
+saveState(false);
 showSection();
 window.addEventListener('hashchange', showSection);
 start();
-initBenchmarks();
-showFoldExample();

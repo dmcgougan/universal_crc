@@ -1,0 +1,45 @@
+/*
+ * universal_crc - CRC code generator for C99 and Rust
+ *
+ * Copyright (C) 2011-2026 Danjel McGougan <danjel@mcgougan.se>
+ *
+ * Ideas and inspiration from at least these sources:
+ *
+ *   A PAINLESS GUIDE TO CRC ERROR DETECTION ALGORITHMS by Ross N. Williams
+ *   (http://www.ross.net/crc/crcpaper.html)
+ *
+ *   PYCRC by Thomas Pircher
+ *   (https://pycrc.org)
+ *
+ *   Everything we know about CRC but afraid to forget, by Andrew Kadatch and
+ *   Bob Jenkins (2010): the interleaved algorithm is their interleaved
+ *   word-by-word CRC, section 4.11
+ *
+ *   Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
+ *   Instruction, by Vinodh Gopal et al. (Intel, 2009): the clmul algorithm
+ *
+ *   Two-stage CRC reduction by R. J. Glaise (1997) and sparse multiples
+ *   in Chorba by Sam Russell (2024): the xor-fold algorithm
+ *
+ * The built-in models come from the Catalogue of parametrised CRC
+ * algorithms by Greg Cook (https://reveng.sourceforge.io/crc-catalogue/),
+ * all those up to 64 bits.
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3 of the License.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ * The code that this program generates is not covered by the GPL: it is
+ * free to use, copy, modify and distribute for any purpose, without
+ * conditions. See the notice in the generated code.
+ */

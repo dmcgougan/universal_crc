@@ -1,36 +1,46 @@
 # Byte lengths to probe, followed by generator arguments.
-# First is the XOR cutoff (0 for CLMUL only). Mixed kernels also test
+# First is the x86-64 XOR cutoff (0 for CLMUL only). Mixed kernels also test
 # a multiple of 16 groups and the maximum chunk of 255 groups.
-640,1024             -m CRC-16/XMODEM
-640,1024             -m CRC-16/ARC
-640,1024             -m CRC-16/KERMIT
-640,1024             -m CRC-16/CMS
-1024,1057            -m CRC-16/DNP
-1024,1143            -m CRC-8/SMBUS
-2048,2056            -m CRC-16/M17
+640,1024,2048,2304,16384,17408   -m CRC-16/XMODEM
+640,1024,2048,2160,16384,17408   -m CRC-16/ARC
+640,1024,2048,2304,16384,17408   -m CRC-16/KERMIT
+640,1024,2048,2160,16384,17408   -m CRC-16/CMS
+4096,8192,9216       -m CRC-16/T10-DIF
+4096,8192,8640       -m CRC-16/PROFIBUS
+1024,1057,2048,2114  -m CRC-16/DNP
+2048,4088,4096,4599  -m CRC-10/ATM
+4096,2048,2160       width=16 poly=4006 init=ab23 refin=true
+4096,8192,8208       width=19 poly=43 init=321 refout=true
+1024,1143,1280,1397  -m CRC-8/SMBUS
+2048,2056,4096,4112  -m CRC-16/M17
 1024,1134            -m CRC-3/GSM
 1024,1080            -m CRC-4/G-704
 1024,1152            width=64 poly=1 init=1234 refin=true refout=false
-4096,4960            -m CRC-32/CD-ROM-EDC
+4096,4960,8192,8432  -m CRC-32/CD-ROM-EDC
 4096,4608            width=13 poly=188d init=1f0 refout=true xorout=111
 4096,4608            width=17 poly=2042 init=10001 refin=true refout=false
 8192,9216            -m CRC-32/XFER
 8192,8448            -m CRC-24/OPENPGP
 # Probe all 32 input offsets at the C mixed-loop alignment threshold.
 # IEEE also crosses a 96-byte stride and starts a second chunk after 255 groups.
-4096,4512,13216,32768,32786,204416,205216,208512 -m CRC-32/ISO-HDLC
-4096,10624,32768,163584 -m CRC-32/BZIP2
-16384,69056,1078592  -m CRC-64/ECMA-182
-16384,91616,1437664  -m CRC-64/XZ
-32768,144944,2278736 -m CRC-64/NVME
-32768,113168,1772784 width=64 poly=ad93d23594c93659 init=1234 refout=true xorout=111
+4096,4512,13216,32768,32786,204416,205216,208512 --max-vector-bits=256 -m CRC-32/ISO-HDLC
+4096,24576,25088 -m CRC-32/ISO-HDLC
+4096,10624,32768,163584 --max-vector-bits=256 -m CRC-32/BZIP2
+4096,24576,25088 -m CRC-32/BZIP2
+# Exercise the wide dispatch and keep the original mixed-loop boundaries.
+16384,32768,65536 -m CRC-64/XZ
+16384,69056,1078592 --max-vector-bits=256 -m CRC-64/ECMA-182
+16384,91616,1437664 --max-vector-bits=256 -m CRC-64/XZ
+32768,144944,2278736 --max-vector-bits=256 -m CRC-64/NVME
+32768,113168,1772784 --max-vector-bits=256 width=64 poly=ad93d23594c93659 init=1234 refout=true xorout=111
 # Search for mixed folds of different weights, including even polynomials.
-16384,26016,32768,204416 -m CRC-32/ISCSI
-16384,27520,425216   width=39 poly=4820008 init=2345 refout=true xorout=5
-61440,62496,980256   width=48 poly=de17a394fb29 init=a55a refin=true
-61440,100400,1572640 width=57 poly=18a7eda19c75de3 init=5555 refout=true
-61440,133264,2094976 width=64 poly=8563acd628fa3172 init=1234 refin=true refout=false
-61440,99904,784960   width=64 poly=123456789abcdef1 init=1234 refout=true
+16384,26016,32768,204416 --max-vector-bits=256 -m CRC-32/ISCSI
+16384,24576,25024 -m CRC-32/ISCSI
+16384,27520,425216 --max-vector-bits=256 width=39 poly=4820008 init=2345 refout=true xorout=5
+61440,62496,980256 --max-vector-bits=256 width=48 poly=de17a394fb29 init=a55a refin=true
+61440,100400,1572640 --max-vector-bits=256 width=57 poly=18a7eda19c75de3 init=5555 refout=true
+61440,133264,2094976 --max-vector-bits=256 width=64 poly=8563acd628fa3172 init=1234 refin=true refout=false
+61440,99904,784960 --max-vector-bits=256 width=64 poly=123456789abcdef1 init=1234 refout=true
 # The zero polynomial skips the search. The other exhausts the search budget.
 0                    width=64 poly=0 init=1234 refin=true
 0                    width=64 poly=678e5909641b116f init=1234 refout=true

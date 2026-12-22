@@ -1,0 +1,128 @@
+<!doctype html>
+<!-- Run web/build.sh, serve the repository on localhost and open /test/web.html. -->
+<meta charset="utf-8">
+<title>universal_crc browser checks</title>
+<pre id="result">Loading the built site…</pre>
+<iframe title="Generator" src="../web/build/index.html" width="390" height="844"></iframe>
+<script type="module">
+const frame = document.querySelector('iframe');
+const result = document.getElementById('result');
+const get = id => frame.contentDocument.getElementById(id);
+const value = id => get(id).value;
+const text = id => get(id).textContent;
+
+function check(condition, message) {
+    if (!condition) throw new Error(message);
+}
+
+async function wait(condition, message) {
+    for (let i = 0; i < 200; i++) {
+        if (condition()) return;
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(message);
+}
+
+function change(id, next) {
+    const field = get(id);
+    field.value = next;
+    check(field.value === next, 'Missing option ' + next);
+    field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input'));
+}
+
+function key(name) {
+    get('model-search').dispatchEvent(new KeyboardEvent('keydown', {key: name}));
+}
+
+const ready = () => wait(() => get('download-all') && !get('download-all').disabled, 'Generation failed');
+
+async function test() {
+    await ready();
+    check(text('status').includes('0xcbf43926'), 'Default CRC');
+    const original = value('model');
+    get('model-search').focus();
+    change('model-search', 'ccitt');
+    check(get('matches').children.length > 2, 'Ambiguous aliases');
+    key('Escape');
+    check(value('model-search') === original, 'Cancelled search');
+    change('model-search', 'unmatched');
+    key('Enter');
+    check(value('model') === original, 'No match must preserve the selection');
+    change('model-search', 'crc32c');
+    key('Enter');
+    check(get('call').hidden && get('download-all').disabled, 'Stale example or download');
+    await ready();
+    check(value('model') === 'CRC-32/ISCSI' && text('status').includes('0xe3069283'), 'CRC-32C alias');
+    change('name', 'packet');
+    await ready();
+    check(text('call-example').includes('packet_calc('), 'C prefix');
+    change('language', 'rust');
+    await ready();
+    check(text('call-example').includes('packet.rs') && text('build-advice').includes('Rust'), 'Rust module');
+    get('acceleration').querySelector('a').click();
+    await wait(() => get('usage-acceleration').open, 'Build settings link');
+    get('sections').querySelectorAll('a')[1].click();
+    await wait(() => !get('performance').hidden, 'Performance tab');
+    const page = frame.contentWindow;
+    async function backFromM7() {
+        const before = page.location.hash;
+        get('performance').querySelector('a[href*="cortex-m7"]').click();
+        await wait(() => !get('m7-results').hidden, 'M7 article link');
+        page.history.back();
+        await wait(() => page.location.hash === before && !get('bench-panel').hidden, 'Back from M7');
+    }
+    await backFromM7();
+    change('bench-input', 'Raspberry Pi 5');
+    change('bench-model', 'CRC-64/XZ');
+    change('bench-size', '2048');
+    check(text('bench-summary').includes('similarly') && text('bench-summary').includes('crc-fast'),
+          'Similar generated timings and faster reference');
+    change('bench-rate', 'ns');
+    change('bench-unit', 'cycles/call');
+    const firstSeries = () => get('legend').querySelector('input');
+    const wasChecked = firstSeries().checked;
+    firstSeries().click();
+    await wait(() => page.location.hash.includes('bench-id=pi5-rust'), 'Share measurement');
+    await backFromM7();
+    check(value('bench-model') === 'CRC-64/XZ', 'Back to pinned chart');
+    const link = page.location.hash;
+    page.location.hash = 'fold-neon';
+    await wait(() => get('fold-neon').open, 'Open article topic');
+    const example = get('xor-fold').querySelector('a.example');
+    check(example.target === '_blank' && example.hash.includes('language=rust'), 'Separate Rust example');
+    page.location.hash = link.replace('pi5-rust', 'missing');
+    await wait(() => text('bench-notice').includes('Unavailable'), 'Unknown build');
+    page.location.hash = link;
+    await wait(() => value('bench-input') === 'Raspberry Pi 5', 'Restore chart');
+    check(value('bench-rate') === 'ns' && value('bench-unit') === 'cycles/call' &&
+          firstSeries().checked !== wasChecked, 'Restore units and series');
+    check(value('name') === 'packet', 'Preserve generator settings');
+    change('bench-input', 'Cortex-M7');
+    check(get('bench-panel').hidden && !get('m7-results').hidden, 'Embedded results');
+    change('bench-input', 'Raspberry Pi 5');
+    check(value('bench-model') === 'CRC-64/XZ' && value('bench-size') === '2048', 'Chart state');
+    check(value('model') === 'CRC-32/ISCSI', 'Independent generator state');
+    get('bench-sync').click();
+    check(value('bench-model') === value('model'), 'Resync with generator');
+
+    change('bench-input', 'Cortex-M7');
+    change('model', 'CRC-64/XZ');
+    await ready();
+    change('bench-input', 'Raspberry Pi 5');
+    check(!get('bench-notice').hidden && text('bench-notice').includes('CRC-64/XZ'),
+          'Generator changed while viewing M7');
+    change('bench-input', 'Cortex-M7');
+    change('name', 'invalid-name');
+    await wait(() => get('status').classList.contains('error'), 'Invalid name');
+    change('bench-input', 'Raspberry Pi 5');
+    check(get('bench-sync').disabled && get('call').hidden, 'Invalid generator while viewing M7');
+}
+
+try {
+    await test();
+    result.textContent = 'PASS';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message;
+    throw error;
+}
+</script>

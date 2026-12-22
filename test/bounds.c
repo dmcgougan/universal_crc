@@ -9,6 +9,17 @@
 #include "crc.h"
 #include "slow.h"
 
+#ifdef UC_CPU_PCLMULQDQ
+/* Exercise the basic x86 kernel even on hosts that support SSSE3. */
+uint8_t crc_cpu_detect(void)
+{
+#ifdef __x86_64__
+    if (__builtin_cpu_supports("pclmul")) return UC_CPU_PCLMULQDQ;
+#endif
+    return 0;
+}
+#endif
+
 static int check(const uint8_t *data, size_t size, size_t len)
 {
     size_t cut = len / 3;
@@ -16,6 +27,15 @@ static int check(const uint8_t *data, size_t size, size_t len)
         const uint8_t *p = end ? data + size - len : data;
         /* Feed a prefix so the accelerated call starts from a running state. */
         uint64_t want = slow_update(slow_update(slow_init(), data, 37), p, len);
+        /* test.sh supplies the same sizes to the generator and this driver. */
+#define FIXED(n) \
+        if (len == (n) && (crc_update_##n(crc_update(crc_init(), data, 37), p) != want || \
+                           crc_calc_##n(p) != slow_calc(p, len))) { \
+            fprintf(stderr, "Fixed-size CRC mismatch, length %zu\n", len); \
+            return 1; \
+        }
+#include "fixed.inc"
+#undef FIXED
         if (crc_update(crc_update(crc_init(), data, 37), p, len) != want ||
             crc_update(crc_update(crc_init(), p, cut), p + cut, len - cut) !=
                 crc_update(crc_init(), p, len) ||
@@ -51,7 +71,7 @@ int main(void)
     for (size_t i = 0; i < size; i++) {
         data[i] = (uint8_t)(i ^ (i >> 8) ^ (i >> 16));
     }
-    for (size_t len = 0; len <= 256; len++) {
+    for (size_t len = 0; len <= 769; len++) {
         if (check(data, size, len)) {
             return 1;
         }

@@ -1,10 +1,6 @@
 /*
- * Speed of generated CRC code; test/perf.sh builds this with each generated
- * crc.c. Prints the throughput for 64 KiB buffers in GB/s, then the time of
- * one call for 64-byte buffers in nanoseconds.
- *
- * Optional arguments add timings in ns for other buffer sizes. PERF_SWEEP
- * prints only the requested sizes, one time in ns and checksum in hex per line.
+ * Shared timing loop for perf.sh and bench.py. For each requested size
+ * print ns per call, checksum in hex and user CPU cycles per call.
  * Each time is the best of PERF_RUNS runs after calibrating the call count
  * to reach PERF_MS milliseconds. By default the buffer stays in cache.
  * PERF_STREAM_MIB moves successive calls through a larger buffer.
@@ -13,12 +9,7 @@
  * PERF_SCAN measures a read-only XOR scan using the same timing loop.
  */
 
-#define _POSIX_C_SOURCE 199309L
-
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
+#include "perf-clock.h"
 
 #ifndef PERF_MS
 #define PERF_MS 20
@@ -45,9 +36,6 @@ enum { SIZE = 64 * 1024 };
 
 #if defined(PERF_COPY_ONLY) && !defined(PERF_COPY)
 #define PERF_COPY
-#endif
-#if defined(PERF_COPY) || defined(PERF_SCAN)
-#include <string.h>
 #endif
 
 #ifdef PERF_COPY
@@ -122,14 +110,6 @@ extern uint64_t rust_crc(const void *, size_t);
 #define CALC(data, len) crc_calc((data), (len))
 #endif
 
-static double now(void)
-{
-    struct timespec t;
-
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
 static volatile uint64_t sink;
 
 static inline uint64_t process(const uint8_t *data, size_t pos, size_t len)
@@ -141,9 +121,10 @@ static inline uint64_t process(const uint8_t *data, size_t pos, size_t len)
     return CALC(data + pos, len);
 }
 
-static double run(const uint8_t *data, size_t len, unsigned long calls, size_t *cursor)
+static struct timing run(const uint8_t *data, size_t len, unsigned long calls, size_t *cursor)
 {
     size_t pos = *cursor;
+    struct counter before = read_counter();
     double start = now();
     uint64_t sum = 0;
 
@@ -158,28 +139,30 @@ static double run(const uint8_t *data, size_t len, unsigned long calls, size_t *
     }
     *cursor = pos;
     sink = sum;
-    return now() - start;
+    return finish(start, before);
 }
 
-/* Best time of one call, in seconds */
-static double time_per_call(const uint8_t *data, size_t len)
+/* Keep the cycle count from the fastest wall-clock sample. */
+static struct timing time_per_call(const uint8_t *data, size_t len)
 {
     unsigned long calls = 1;
     /* Continue across samples even when one run covers only part of the buffer. */
     size_t cursor = 0;
-    double best;
+    struct timing best;
 
-    while (run(data, len, calls, &cursor) < PERF_MS / 1000.0) {
+    while (run(data, len, calls, &cursor).seconds < PERF_MS / 1000.0) {
         calls *= 2;
     }
     best = run(data, len, calls, &cursor);
     for (int i = 1; i < PERF_RUNS; i++) {
-        double t = run(data, len, calls, &cursor);
-        if (t < best) {
+        struct timing t = run(data, len, calls, &cursor);
+        if (t.seconds < best.seconds) {
             best = t;
         }
     }
-    return best / (double)calls;
+    best.seconds /= (double)calls;
+    best.cycles /= (double)calls;
+    return best;
 }
 
 int main(int argc, char **argv)
@@ -189,7 +172,6 @@ int main(int argc, char **argv)
         scan = scan_avx2;
     }
 #endif
-#ifdef PERF_SWEEP
     if (argc < 2) {
         return 1;
     }
@@ -198,7 +180,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-#endif
+    open_counter();
     uint8_t *data = malloc(REGION);
     uint32_t x = 12345;
 
@@ -219,10 +201,6 @@ int main(int argc, char **argv)
         data[i] = (uint8_t)(x >> 16);
     }
 
-#ifndef PERF_SWEEP
-    printf("%.2f %.1f", SIZE / time_per_call(data, SIZE) * 1e-9,
-           time_per_call(data, 64) * 1e9);
-#endif
     int status = 0;
     for (int i = 1; i < argc; i++) {
         char *end;
@@ -231,8 +209,7 @@ int main(int argc, char **argv)
             status = 1;
             break;
         }
-#ifdef PERF_SWEEP
-        double ns = time_per_call(data, len) * 1e9;
+        struct timing t = time_per_call(data, len);
         uint64_t check = process(data, 0, len);
 #ifdef PERF_COPY
         if (memcmp(destination, data, len) || check != CALC(data, len)) {
@@ -241,14 +218,8 @@ int main(int argc, char **argv)
             break;
         }
 #endif
-        printf("%.6f %llx\n", ns, (unsigned long long)check);
-#else
-        printf(" %.1f", time_per_call(data, len) * 1e9);
-#endif
+        printf("%.6f %llx %.6f\n", t.seconds * 1e9, (unsigned long long)check, t.cycles);
     }
-#ifndef PERF_SWEEP
-    putchar('\n');
-#endif
 #ifdef PERF_COPY
     free(destination);
 #endif
